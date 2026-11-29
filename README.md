@@ -463,3 +463,85 @@ Current limitations:
   broader labeled question set.
 - Agent-framework registration and customer-facing API integration are
   separate follow-up work.
+
+  ### Evidence guardrails and safe abstention
+
+Retrieved passages are candidates, not proof that a question can be
+answered. Evidence assessment uses the local Ollama model `llama3.2:3b`
+before preparing a review-only outcome.
+
+The assessor returns a structured decision:
+- `supported`
+- `clarification_required`
+- `unsupported`
+- `conflicting_evidence`
+- `account_lookup_required`
+- `human_review_required`
+
+The model selects source IDs and line ranges. Application code validates
+these selections and extracts original source text instead of accepting
+model-written quotations. Selected sections are returned in full, once
+per source, to preserve table headers and surrounding conditions.
+
+For a tentative supported decision, each selected source is assessed
+again individually. Sources judged unsupported are removed. If none
+remain, the outcome abstains. Review failures do not return tentative
+support.
+
+#### Application outcomes
+
+`guard_retrieval` returns:
+- `evidence_ready`: verified source excerpts are available for human review.
+- `abstained`: a fixed message requests clarification, explains insufficient
+  evidence, or identifies the need for account lookup or human review.
+- `unavailable`: retrieval, assessment, or evidence validation failed.
+
+All outcomes require human review. This component does not send replies,
+perform account lookups, issue refunds, change subscriptions, or create
+an escalation. Its messages do not claim those actions occurred.
+
+A narrow English routing heuristic identifies explicit personal payment
+and account-state questions before evidence assessment. It indicates
+that an authorized lookup is needed; it does not grant access.
+
+#### Tests
+
+The unit tests mock Ollama and verify structured output validation,
+source selection, exact extraction, duplicate removal, abstention,
+account routing, and failure handling.
+
+```bash
+python -m pytest \
+  tests/unit/test_evidence_schemas.py \
+  tests/unit/test_evidence.py \
+  tests/unit/test_guardrails.py \
+  tests/unit/test_request_scope.py -q
+```
+
+Local smoke testing also checked:
+- Team monthly pricing: supported by the complete Available plans section.
+- An undocumented lifetime Enterprise plan: unsupported.
+- A synthetic personal card charge: account lookup required.
+
+These examples were used during development and are not a held-out
+quality benchmark.
+
+#### Limitations
+
+- Model judgments can be wrong. Exact source matching verifies provenance,
+  not semantic correctness.
+- Source-by-source review uses the same model and is not an independent
+  correctness guarantee.
+- Each retained source must independently support the question. Questions
+  requiring several complementary sources may conservatively abstain.
+- A reported conflict confined to one source section fails closed.
+- Account routing is a narrow English heuristic, not comprehensive intent
+  classification or an authorization mechanism.
+- Structured output and prompt instructions do not guarantee resistance
+  to prompt injection.
+- Input budgets and per-request timeouts are enforced. Source review adds
+  model calls and latency; an end-to-end deadline is not yet implemented.
+- Broader evaluation must cover paraphrases, unrelated questions, false
+  premises, conflicting documents, and adversarial instructions.
+- Supported outcomes contain evidence for review, not a generated final
+  customer answer.
