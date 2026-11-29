@@ -362,3 +362,104 @@ python -m pytest \
   tests/unit/test_embeddings.py \
   tests/integration/test_vector_index.py -q
 ```
+
+### Typed knowledge retrieval
+
+`RetrievalTool` searches active knowledge chunks using the query
+embedder's profile. It returns evidence and citations, not a generated
+customer-facing answer.
+
+Input is validated through `RetrievalQuery`:
+- `query`: trimmed text, 1–2,000 characters, containing a letter or number.
+- `top_k`: integer from 1 to 10; default 5.
+- `min_similarity`: cosine similarity threshold from -1 to 1;
+  default 0.5. This is an initial setting, not a calibrated confidence score.
+
+Example:
+
+```python
+import httpx
+
+from app.database import engine
+from app.retrieval.embeddings import OllamaEmbedder
+from app.retrieval.schemas import RetrievalQuery
+from app.retrieval.tool import RetrievalTool
+
+try:
+    with httpx.Client(
+        base_url="http://127.0.0.1:11434",
+        timeout=120.0,
+        trust_env=False,
+    ) as client:
+        tool = RetrievalTool(engine, OllamaEmbedder(client))
+        result = tool.retrieve(
+            RetrievalQuery(
+                query="What is included in the TaskFlow Team plan?",
+                top_k=3,
+            )
+        )
+        print(result.model_dump_json(indent=2))
+finally:
+    engine.dispose()
+```
+
+Ollama client initialization can raise `EmbeddingError` before the
+retrieval tool is constructed; callers should handle this at their
+application boundary.
+
+#### Outcomes
+
+- `ok`: eligible evidence was found.
+- `empty`: no active documents, no results above the similarity threshold,
+  or only heading-only candidates.
+- `unavailable`: embedding or database failure, incomplete profile
+  coverage, or invalid index metadata.
+
+Invalid requests raise a validation error before query embedding.
+
+Only active chunks with the current embedding profile are eligible.
+Missing embeddings for any active chunk return `index_not_ready`
+instead of a partial result.
+
+#### Ranking and citations
+
+PostgreSQL computes cosine distances. Candidates meeting the similarity
+threshold are ranked using reciprocal rank fusion of semantic ranks and
+rarity-weighted lexical matches. Heading-only chunks are excluded.
+
+`similarity` is the original cosine similarity.
+`ranking_score` determines the final ordering and is not a confidence
+probability. Neither score guarantees that the evidence answers the query.
+
+Citations include document identity, version, section, source commit,
+content hashes, offsets, and ingestion provenance. Source URLs point to
+immutable Git revisions. Retrieved text and provenance are checked for
+consistency before being returned.
+
+The retriever uses the active ingestion snapshot. It does not select
+historical policies or independently refresh effective dates.
+Re-ingest and index documents when the applicable snapshot changes.
+
+Retrieved content is evidence, not executable instructions, and must
+never override application authorization or human-review rules.
+
+#### Retrieval tests
+
+```bash
+python -m pytest \
+  tests/unit/test_retrieval_schemas.py \
+  tests/unit/test_retrieval_ranking.py \
+  tests/integration/test_retrieval.py -q
+```
+
+Integration tests require PostgreSQL and use synthetic vectors in
+temporary schemas within `resolve_ai_test`. They do not require Ollama.
+
+Current limitations:
+- All active candidates are loaded and validated per query; this is
+  intended for the small initial knowledge base.
+- Lexical normalization is a minimal English heuristic.
+- Retrieval quality and thresholds still require evaluation against a
+  broader labeled question set.
+- Agent-framework registration and customer-facing API integration are
+  separate follow-up work.
