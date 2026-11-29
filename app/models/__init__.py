@@ -1,3 +1,4 @@
+from app.models.embedding import KnowledgeEmbedding
 from app.models.identity import Customer, User
 from app.models.knowledge import IngestionRun, KnowledgeChunk, KnowledgeDocument
 from app.models.subscription import Subscription
@@ -11,4 +12,5 @@ __all__ = [
     "Subscription",
     "Ticket",
     "User",
+    "KnowledgeEmbedding",
 ]
