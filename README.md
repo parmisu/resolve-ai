@@ -283,3 +283,82 @@ prerelease versions are not supported.
 
 Ingestion replaces the entire TaskFlow knowledge-base snapshot and must
 not be used as a partial-document update operation.
+
+### Local embeddings and vector indexing
+
+Knowledge embeddings are generated locally with Ollama using
+`nomic-embed-text:v1.5` and stored in PostgreSQL through pgvector.
+Each embedding has 768 dimensions.
+
+Prerequisites:
+- Docker Desktop and the database service are running.
+- Ollama is running with `nomic-embed-text:v1.5` installed.
+- Database migrations have been applied.
+- Knowledge ingestion has published an active chunk snapshot.
+
+Prepare the model and database:
+
+```bash
+ollama pull nomic-embed-text:v1.5
+docker compose up -d --wait db
+python -m alembic upgrade head
+```
+
+If no active chunks exist, ingest the knowledge documents first.
+Choose an `--as-of` date appropriate for the documents' effective dates:
+
+```bash
+python -m app.retrieval.ingest --ref HEAD --as-of 2026-11-28
+```
+
+Generate and persist embeddings:
+
+```bash
+python -m app.retrieval.embed_index
+```
+
+Optional settings:
+
+```bash
+python -m app.retrieval.embed_index \
+  --ollama-url http://127.0.0.1:11434 \
+  --batch-size 8
+```
+
+The command reports the embedding profile, model digest, active chunk
+count, and numbers of created and reused embeddings.
+
+Repeated runs reuse embeddings for the same chunk and profile.
+The profile includes the model name and digest, dimensions, task
+prefixes, normalization recipe, and truncation setting. A changed model
+digest produces a different profile; previous embeddings are retained.
+
+Documents use the `search_document: ` prefix; queries use
+`search_query: `. Inputs are sent with truncation disabled. Returned
+vectors must contain 768 finite numeric values and have nonzero
+magnitude; they are then L2-normalized.
+
+Indexing shares the ingestion advisory lock so participating ingestion
+and indexing jobs cannot change the active snapshot concurrently.
+All newly generated embeddings are committed together. A failure
+rolls back new writes from that indexing run.
+
+Do not update or replace the Ollama model while indexing. The client
+checks the model digest before and after embedding requests, but these
+checks do not make a mutable model tag immutable.
+
+Embeddings are persisted at this stage. Similarity retrieval and its
+query interface are implemented separately.
+
+#### Embedding tests
+
+Embedding unit tests mock Ollama responses. Vector indexing integration
+tests use deterministic fake embeddings and temporary schemas in
+`resolve_ai_test`; they do not require a running Ollama server.
+
+```bash
+POSTGRES_DB=resolve_ai_test python -m alembic upgrade head
+python -m pytest \
+  tests/unit/test_embeddings.py \
+  tests/integration/test_vector_index.py -q
+```
