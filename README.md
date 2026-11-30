@@ -545,3 +545,63 @@ quality benchmark.
   premises, conflicting documents, and adversarial instructions.
 - Supported outcomes contain evidence for review, not a generated final
   customer answer.
+
+  ## Evidence-grounded response drafts
+
+ResolveAI can prepare a support response draft from retrieved and assessed
+knowledge-base evidence. Drafts remain subject to human approval and are
+not automatically sent to customers.
+
+### Draft preparation
+
+The `prepare_draft` service:
+
+1. Applies retrieval and evidence guardrails.
+2. Assigns source identifiers to verified evidence.
+3. Generates a concise, single-paragraph draft with source references.
+4. Reviews the draft against its cited evidence.
+5. Returns a draft only when all required review checks pass.
+
+Generated drafts are currently limited to one paragraph of up to 1,200
+characters. Each paragraph must reference at least one supplied source.
+
+Source identifiers are mapped to the original citations in application
+code. The model does not create source URLs or provenance metadata.
+Retained citations include document identity, version, section, chunk
+identity, and the immutable Git source reference.
+
+### Outcomes
+
+- `draft_ready`: a reviewed draft with its cited sources.
+- `abstained`: evidence guardrails could not support an answer or require
+  clarification, account access, or human intervention.
+- `unavailable`: retrieval or evidence assessment could not complete.
+- `draft_unavailable`: generation failed, the candidate did not match the
+  verified inputs, or draft review failed or rejected the response.
+
+Unapproved draft text is not included in failure responses.
+All outcomes require human review.
+
+`render_draft` produces a plain-text preview labelled
+`DRAFT — HUMAN APPROVAL REQUIRED`, with source identifiers and references.
+
+### Local dependencies
+
+Live draft preparation requires PostgreSQL, indexed knowledge embeddings,
+and Ollama with the configured embedding and generation models:
+
+- `nomic-embed-text:v1.5`
+- `llama3.2:3b`
+
+Unit tests mock model responses and do not require a running Ollama server.
+
+### Limitations
+
+Automated review is an additional check, not a guarantee of factual
+correctness. Generation and review use the same local model and can share
+errors. Source references establish provenance but do not by themselves
+prove that every claim follows from the evidence.
+
+The current implementation prepares drafts only. Customer delivery,
+persistent draft storage, and the human approval workflow are not
+implemented by this service.
