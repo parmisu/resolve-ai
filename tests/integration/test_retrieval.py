@@ -340,3 +340,98 @@ def test_database_failure_is_unavailable_not_empty(database_engine, monkeypatch)
 
     assert result.status == "unavailable"
     assert result.reason == "database_unavailable"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("document_id", "TF-TST-999"),
+        ("document_version", "9.0.0"),
+        ("document_sha256", "0" * 64),
+        ("chunk_id", "0" * 64),
+        ("chunk_sha256", "0" * 64),
+        ("body_char_end", 9999),
+        ("ingestion_run_id", str(uuid4())),
+        ("ingested_at", "2000-01-01T00:00:00Z"),
+    ],
+)
+def test_inconsistent_citation_fields_fail_closed(
+    database_engine, seed_index, field, value
+):
+    chunk_ids = seed_index(["## Team plan\n\nThe Team plan includes 15 members.\n"])
+
+    with Session(database_engine) as session, session.begin():
+        chunk = session.get(KnowledgeChunk, chunk_ids[0])
+        chunk.chunk_metadata = {
+            **chunk.chunk_metadata,
+            field: value,
+        }
+
+    result = retrieve(database_engine)
+
+    assert result.status == "unavailable"
+    assert result.reason == "invalid_index_metadata"
+    assert result.hits == ()
+
+
+def test_missing_source_metadata_fails_closed(database_engine, seed_index):
+    chunk_ids = seed_index(["## Team plan\n\nThe Team plan includes 15 members.\n"])
+
+    with Session(database_engine) as session, session.begin():
+        chunk = session.get(KnowledgeChunk, chunk_ids[0])
+        metadata = dict(chunk.chunk_metadata)
+        del metadata["source_commit"]
+        chunk.chunk_metadata = metadata
+
+    result = retrieve(database_engine)
+
+    assert result.status == "unavailable"
+    assert result.reason == "invalid_index_metadata"
+    assert result.hits == ()
+
+
+def test_exact_plan_evidence_ranks_above_unrelated_content(database_engine, seed_index):
+    texts = [
+        "## Workspace roles\n\nOwners manage invitations and permissions.\n",
+        "## Team plan\n\nThe Team plan includes 15 members and 50 active projects.\n",
+        "## Troubleshooting\n\nRefresh your browser if the page stops loading.\n",
+    ]
+    chunk_ids = seed_index(texts)
+
+    # Equal vectors isolate lexical ranking from embedding-model behavior.
+    result = retrieve(database_engine, top_k=1)
+
+    assert result.status == "ok"
+    assert len(result.hits) == 1
+    assert result.hits[0].citation.chunk_id == chunk_ids[1]
+    assert result.hits[0].text == texts[1]
+
+
+def test_keyword_match_cannot_bypass_similarity_threshold(database_engine, seed_index):
+    seed_index(
+        ["## Team plan\n\nThe Team plan includes 15 members.\n"],
+        vector_axis=1,
+    )
+
+    result = retrieve(database_engine, min_similarity=0.5)
+
+    assert result.status == "empty"
+    assert result.reason == "below_similarity_threshold"
+    assert result.hits == ()
+
+
+def test_heading_only_candidate_does_not_hide_usable_evidence(
+    database_engine, seed_index
+):
+    chunk_ids = seed_index(
+        [
+            "# Team plan\n\n",
+            "## Team plan details\n\nThe Team plan includes 15 members.\n",
+        ]
+    )
+
+    result = retrieve(database_engine, top_k=1)
+
+    assert result.status == "ok"
+    assert len(result.hits) == 1
+    assert result.hits[0].citation.chunk_id == chunk_ids[1]

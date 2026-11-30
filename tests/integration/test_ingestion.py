@@ -11,7 +11,12 @@ from sqlalchemy.schema import CreateSchema, DropSchema
 from app.config import get_settings
 from app.database import Base
 from app.models import IngestionRun, KnowledgeChunk, KnowledgeDocument
+from app.retrieval.chunking import sha256_text
+from app.retrieval.embeddings import DIMENSIONS, MODEL_NAME, EmbeddingProfile
 from app.retrieval.indexing import ingest_repository
+from app.retrieval.schemas import RetrievalQuery
+from app.retrieval.tool import RetrievalTool
+from app.retrieval.vector_index import index_active_chunks
 
 AS_OF = date(2026, 11, 28)
 
@@ -251,3 +256,163 @@ def test_storage_failure_preserves_active_index(database_engine, repository):
     with Session(database_engine) as session:
         statuses = list(session.scalars(select(IngestionRun.status)))
         assert sorted(statuses) == ["completed", "failed"]
+
+
+class LifecycleEmbedder:
+    """Deterministic vectors for testing storage and retrieval behavior."""
+
+    profile = EmbeddingProfile(MODEL_NAME, "a" * 64)
+
+    @staticmethod
+    def vector():
+        return [1.0] + [0.0] * (DIMENSIONS - 1)
+
+    def verify_model(self):
+        return None
+
+    def embed_documents(self, texts):
+        return [self.vector() for _ in texts]
+
+    def embed_query(self, text):
+        return self.vector()
+
+
+def retrieve_policy(database_engine):
+    return RetrievalTool(database_engine, LifecycleEmbedder()).retrieve(
+        RetrievalQuery(
+            query="What is the current policy?",
+            top_k=5,
+            min_similarity=0.5,
+        )
+    )
+
+
+def publish_policy(repository, database_engine):
+    result = ingest(repository, database_engine)
+    assert result["status"] == "completed"
+    index_active_chunks(database_engine, LifecycleEmbedder())
+    return result
+
+
+def test_replacement_returns_only_new_evidence_and_provenance(
+    database_engine, repository
+):
+    first_run = publish_policy(repository, database_engine)
+    first = retrieve_policy(database_engine)
+
+    assert first.status == "ok"
+    assert len(first.hits) == 1
+    old_hit = first.hits[0]
+    assert "Original policy." in old_hit.text
+
+    write_revision(
+        repository,
+        version="1.1.0",
+        body="Updated policy replaces the original policy.",
+    )
+    second_run = ingest(repository, database_engine)
+    assert second_run["status"] == "completed"
+
+    # New active chunks must not silently reuse old-version embeddings.
+    pending = retrieve_policy(database_engine)
+    assert pending.status == "unavailable"
+    assert pending.reason == "index_not_ready"
+    assert pending.hits == ()
+
+    index_active_chunks(database_engine, LifecycleEmbedder())
+    result = retrieve_policy(database_engine)
+
+    assert result.status == "ok"
+    assert len(result.hits) == 1
+
+    hit = result.hits[0]
+    citation = hit.citation
+
+    assert "Updated policy replaces the original policy." in hit.text
+    assert "Original policy." not in hit.text
+    assert citation.chunk_id != old_hit.citation.chunk_id
+    assert citation.document_id == "TF-TST-001"
+    assert citation.document_version == "1.1.0"
+    assert citation.title == "Indexing example"
+    assert citation.section_path == ("Example",)
+    assert citation.source_path == "data/knowledge_base/example.md"
+    assert citation.source_commit == second_run["source_commit"]
+    assert citation.source_commit != first_run["source_commit"]
+    assert citation.chunk_sha256 == sha256_text(hit.text)
+    assert str(citation.ingestion_run_id) == second_run["ingestion_run_id"]
+    assert citation.ingested_at.utcoffset().total_seconds() == 0
+    assert citation.source_url == (
+        "https://github.com/parmisu/resolve-ai/blob/"
+        f"{second_run['source_commit']}/data/knowledge_base/example.md"
+    )
+
+    with Session(database_engine) as session:
+        current = session.get(KnowledgeChunk, citation.chunk_id)
+        document = session.get(KnowledgeDocument, current.document_revision_id)
+        retired = session.get(KnowledgeChunk, old_hit.citation.chunk_id)
+
+        assert current.is_active is True
+        assert retired.is_active is False
+        assert citation.document_sha256 == document.document_sha256
+        assert citation.ingested_at == current.ingested_at
+        assert citation.ingestion_run_id == current.last_ingestion_run_id
+
+
+def test_rejected_replacement_keeps_previous_evidence_retrievable(
+    database_engine, repository
+):
+    publish_policy(repository, database_engine)
+    before = retrieve_policy(database_engine)
+    assert before.status == "ok"
+
+    # Same version with different content must not replace published evidence.
+    write_revision(
+        repository,
+        body="Unauthorized replacement without a version bump.",
+    )
+    failed = ingest(repository, database_engine)
+
+    assert failed["status"] == "failed"
+    assert failed["published"] is False
+
+    after = retrieve_policy(database_engine)
+    assert after.status == "ok"
+    assert after.hits == before.hits
+    assert "Unauthorized replacement" not in after.hits[0].text
+
+
+def test_reingestion_reuses_embeddings_and_refreshes_citations(
+    database_engine, repository
+):
+    first_run = publish_policy(repository, database_engine)
+    before = retrieve_policy(database_engine)
+    assert before.status == "ok"
+
+    (repository / "notes.txt").write_text(
+        "Unrelated repository update.\n",
+        encoding="utf-8",
+    )
+    git(repository, "add", ".")
+    git(repository, "commit", "-m", "Update unrelated notes")
+
+    second_run = ingest(repository, database_engine)
+    assert second_run["status"] == "completed"
+
+    indexed = index_active_chunks(database_engine, LifecycleEmbedder())
+    after = retrieve_policy(database_engine)
+
+    assert indexed.created_embeddings == 0
+    assert indexed.reused_embeddings == 1
+    assert after.status == "ok"
+    assert len(after.hits) == 1
+
+    old_hit = before.hits[0]
+    new_hit = after.hits[0]
+
+    assert new_hit.text == old_hit.text
+    assert new_hit.citation.chunk_id == old_hit.citation.chunk_id
+    assert new_hit.citation.chunk_sha256 == old_hit.citation.chunk_sha256
+    assert new_hit.citation.source_commit == second_run["source_commit"]
+    assert new_hit.citation.source_commit != first_run["source_commit"]
+    assert str(new_hit.citation.ingestion_run_id) == second_run["ingestion_run_id"]
+    assert new_hit.citation.ingestion_run_id != old_hit.citation.ingestion_run_id
