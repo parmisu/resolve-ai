@@ -605,3 +605,92 @@ prove that every claim follows from the evidence.
 The current implementation prepares drafts only. Customer delivery,
 persistent draft storage, and the human approval workflow are not
 implemented by this service.
+
+## Advisory ticket classification
+
+Ticket classification uses local Ollama with `qwen2.5:7b`.
+
+Install the model before running live classification:
+
+```bash
+ollama pull qwen2.5:7b
+```
+
+The classifier returns a validated Pydantic result containing:
+
+- An existing ticket category.
+- A suggested priority: low, normal, high, or urgent.
+- A suggested route.
+- Explicit escalation flags.
+- A bounded rationale for internal review.
+
+Invalid output, inconsistent flags, truncated responses, and dependency
+failures produce explicit errors rather than a guessed classification.
+The adapter makes one request without automatic retries.
+
+Application policy produces the effective route separately from the model
+suggestion. It preserves existing mandatory escalation, combines required
+flags, and applies narrow English guards for explicit human-support and
+subscription-change requests. Existing account-lookup routing is also
+applied.
+
+Trusted classification context must come from authorized application data,
+not customer-supplied fields or model output.
+
+This component does not update tickets, execute account changes, create
+an escalation record, send replies, or grant authorization.
+
+### Development observations
+
+On six manually authored development cases using the same revised prompt:
+
+- Llama 3.2 3B with the original policy matched 2/6 cases.
+- Qwen 2.5 7B with the original policy matched 3/6 cases.
+- Qwen 2.5 7B with the additional request guards matched 5/6 cases.
+
+A match requires the expected category, priority, effective route, and
+escalation flags. These are small development smoke tests, not held-out
+accuracy estimates.
+
+In the final run, application guards corrected missed subscription-change
+and human-support requests. The model's raw route suggestions remained
+incorrect for those two cases.
+
+The remaining mismatch was a report of suspicious access from the previous
+week, classified as urgent instead of high. Security escalation was retained;
+the application did not automatically lower the suggested priority.
+
+### Limitations
+
+Pydantic validates structure and declared consistency rules, not semantic
+correctness. The model can miss requests, invent escalation reasons, or
+overestimate urgency.
+
+Request guards cover a limited set of English expressions. Absence of a
+guard match is not evidence that a request is safe or suitable for
+autonomous handling. The guards were developed using observed failures.
+
+Rationale remains untrusted model-generated text. Prompt instructions do
+not guarantee that it excludes sensitive information; do not automatically
+publish it or log it as sanitized content.
+
+Model tags are mutable. These smoke-test results are not a digest-pinned,
+repeated evaluation.
+
+The adapter uses a per-request HTTP timeout. Shared workflow budgets and
+an end-to-end deadline are not implemented by this component.
+
+The classifier is not yet integrated into the LangGraph runtime or a
+customer-facing API. Human oversight remains required.
+
+### Tests
+
+Classification unit tests mock Ollama and do not require a running model:
+
+```bash
+python -m pytest \
+  tests/unit/test_classification_schemas.py \
+  tests/unit/test_classifier.py \
+  tests/unit/test_classification_policy.py \
+  tests/unit/test_request_guards.py -q
+```
