@@ -753,3 +753,55 @@ Run the tests with PostgreSQL available:
 
 ```bash
 python -m pytest tests/integration/test_subscription_tool.py -q
+
+## Synthetic ticket history
+
+`SyntheticTicketHistoryTool` reads other tickets belonging to the customer
+who owns the current authorized ticket.
+
+The application supplies authenticated user and current ticket IDs through
+`TicketHistoryContext`. This context must not be controlled by an LLM or
+taken directly from an untrusted request body.
+
+### Scope and access
+
+- Active customers can access history through their own tickets.
+- Active support agents and administrators can access customer tickets.
+- Staff results remain scoped to the current ticket's customer.
+- Requester and owner must be active synthetic identities.
+- The owner must have the customer role.
+- Only the development environment is supported.
+- Missing and inaccessible tickets return the same access-denied outcome.
+
+### Bounded results
+
+The query accepts a strict integer limit: default 5, minimum 1, maximum 20.
+
+Results exclude the current ticket and are ordered by creation time
+descending, then ticket ID descending. `has_more` indicates additional
+matching tickets. This version does not provide cursor or offset pagination.
+
+Each item includes its ticket ID, stored status, version, timestamps, and
+up to 1,000 characters of its message. `message_truncated` identifies
+shortened excerpts.
+
+An authorized lookup with no other tickets returns a successful empty list.
+Results represent current ticket records, not a conversation transcript
+or a complete status-change audit history.
+
+### Safety and failures
+
+Authorization and history reads share a PostgreSQL repeatable-read,
+read-only transaction. Statement and lock timeouts bound individual
+database operations, not the entire request duration.
+
+Typed errors distinguish invalid input, disallowed environments, denied
+access, database timeouts, database failures, and invalid history data.
+Underlying database exception details are not returned.
+
+Historical messages remain untrusted customer content. They must not
+override agent instructions or authorize actions. Excerpts are not
+guaranteed to be free of sensitive information.
+
+The tool does not modify tickets or send messages. API and LangGraph
+integration remain separate work.
