@@ -694,3 +694,62 @@ python -m pytest \
   tests/unit/test_classification_policy.py \
   tests/unit/test_request_guards.py -q
 ```
+
+## Synthetic subscription lookup
+
+`SyntheticSubscriptionTool` provides read-only subscription facts for
+the customer who owns an authorized ticket.
+
+The application supplies `SubscriptionLookupContext` using an authenticated
+user ID and a server-selected ticket ID. This context must not come directly
+from an LLM or an untrusted request body. UUID validation is not authentication.
+
+### Access rules
+
+- Active customers can read subscription facts through their own tickets.
+- Active support agents and administrators can access customer tickets.
+- The ticket owner must be an active customer.
+- Requester and owner identities must use the `synthetic:` subject prefix.
+- The tool runs only when `APP_ENV=development`.
+- Missing and inaccessible tickets return the same `access_denied` outcome.
+
+The synthetic prefix restricts demo data; it does not establish identity
+or replace authentication.
+
+### Returned facts
+
+Successful results contain the stored plan code, subscription status,
+billing-period dates, cancellation-at-period-end flag, record update time,
+and lookup observation time.
+
+Customer email addresses, authentication subjects, and payment credentials
+are not returned.
+
+Stored facts are reported without inferring lifecycle changes from the
+current date. In particular, an active subscription with
+`cancel_at_period_end=true` is not reported as already cancelled.
+`observed_at` records lookup time, not proof that upstream billing data
+has been refreshed.
+
+### Typed failures
+
+Failures distinguish invalid requests, disallowed environments, denied
+access, missing subscriptions, database timeouts, database failures,
+and invalid subscription data.
+
+A missing subscription does not imply a default plan or cancellation.
+Database errors do not expose SQL statements or underlying exception text.
+
+### Read-only execution and limits
+
+Each lookup uses a PostgreSQL read-only transaction with a five-second
+statement timeout and a two-second lock timeout. These limits do not
+constitute a complete end-to-end request deadline.
+
+The tool does not change subscriptions, issue refunds, cancel accounts,
+or update tickets. API and LangGraph integration are separate work.
+
+Run the tests with PostgreSQL available:
+
+```bash
+python -m pytest tests/integration/test_subscription_tool.py -q
