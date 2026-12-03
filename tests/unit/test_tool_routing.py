@@ -1,0 +1,367 @@
+from datetime import datetime, timezone
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+
+from app.agents.classification_policy import ClassificationContext
+from app.agents.classification_schemas import (
+    ClassificationRequest,
+    ClassificationResult,
+    EscalationFlag,
+)
+from app.agents.tool_routing import (
+    PolicyToolRouter,
+    ToolName,
+    ToolRoutingContext,
+)
+from app.retrieval.schemas import RetrievalEmpty, RetrievalUnavailable
+from app.tools.subscription_schemas import SubscriptionLookupFailure
+from app.tools.ticket_history_schemas import TicketHistorySuccess
+
+
+def classification(route="knowledge", flags=()):
+    return ClassificationResult(
+        category="billing_and_subscription",
+        priority="normal",
+        route_suggestion=route,
+        escalation_flags=flags,
+        rationale="Synthetic test classification.",
+    )
+
+
+@pytest.fixture
+def setup():
+    context = ToolRoutingContext(
+        authenticated_user_id=uuid4(),
+        ticket_id=uuid4(),
+        expected_customer_id=uuid4(),
+        policy=ClassificationContext(
+            existing_mandatory_escalation=False,
+            required_flags=(),
+        ),
+    )
+    request = ClassificationRequest(
+        message="What are the published subscription plans?"
+    )
+    retriever = Mock()
+    subscription = Mock()
+    history = Mock()
+
+    retriever.retrieve.return_value = RetrievalEmpty(
+        query=request.message,
+        profile_id="a" * 64,
+        reason="below_similarity_threshold",
+    )
+    history.lookup.return_value = TicketHistorySuccess(
+        customer_id=context.expected_customer_id,
+        items=(),
+        has_more=False,
+        observed_at=datetime.now(timezone.utc),
+    )
+
+    subscription.lookup.return_value = {
+        "status": "ok",
+        "subscription": {
+            "subscription_id": str(uuid4()),
+            "customer_id": str(context.expected_customer_id),
+            "plan_code": "team",
+            "status": "active",
+            "current_period_start": "2026-11-01T00:00:00Z",
+            "current_period_end": "2026-12-01T00:00:00Z",
+            "cancel_at_period_end": False,
+            "record_updated_at": "2026-11-01T00:00:00Z",
+            "observed_at": "2026-12-02T00:00:00Z",
+        },
+    }
+
+    return {
+        "context": context,
+        "request": request,
+        "retriever": retriever,
+        "subscription": subscription,
+        "history": history,
+    }
+
+
+def router(setup, max_calls=2):
+    return PolicyToolRouter(
+        retriever=setup["retriever"],
+        subscription=setup["subscription"],
+        history=setup["history"],
+        max_calls=max_calls,
+    )
+
+
+def assert_no_calls(setup):
+    setup["retriever"].retrieve.assert_not_called()
+    setup["subscription"].lookup.assert_not_called()
+    setup["history"].lookup.assert_not_called()
+
+
+def test_knowledge_only_calls_retrieval_and_preserves_empty(setup):
+    result = router(setup).execute(setup["request"], classification(), setup["context"])
+
+    assert result.status == "tools_completed"
+    assert result.attempted_tools == (ToolName.RETRIEVAL,)
+    assert result.retrieval.status == "empty"
+    assert result.requires_human_review is True
+
+    query = setup["retriever"].retrieve.call_args.args[0]
+    assert query.query == setup["request"].message
+    assert query.top_k == 3
+    assert query.min_similarity == 0.5
+    setup["subscription"].lookup.assert_not_called()
+    setup["history"].lookup.assert_not_called()
+
+
+def test_account_lookup_uses_trusted_identity(setup):
+    result = router(setup).execute(
+        setup["request"],
+        classification("account_lookup"),
+        setup["context"],
+    )
+
+    assert result.status == "tools_completed"
+    assert result.attempted_tools == (ToolName.SUBSCRIPTION,)
+    passed = setup["subscription"].lookup.call_args.args[0]
+    assert passed.authenticated_user_id == setup["context"].authenticated_user_id
+    assert passed.ticket_id == setup["context"].ticket_id
+    setup["retriever"].retrieve.assert_not_called()
+    setup["history"].lookup.assert_not_called()
+
+
+def test_policy_overrides_model_knowledge_for_personal_plan(setup):
+    result = router(setup).execute(
+        ClassificationRequest(message="Which subscription plan am I on?"),
+        classification("knowledge"),
+        setup["context"],
+    )
+
+    assert result.route.value == "account_lookup"
+    assert result.attempted_tools == (ToolName.SUBSCRIPTION,)
+    setup["retriever"].retrieve.assert_not_called()
+
+
+def test_existing_escalation_prevents_all_tools(setup):
+    context = setup["context"].model_copy(
+        update={
+            "policy": ClassificationContext(
+                existing_mandatory_escalation=True,
+                required_flags=(),
+            ),
+            "include_history": True,
+        }
+    )
+    result = router(setup).execute(setup["request"], classification(), context)
+
+    assert result.status == "handoff_required"
+    assert result.attempted_tools == ()
+    assert_no_calls(setup)
+
+
+def test_explicit_human_request_prevents_tools(setup):
+    result = router(setup).execute(
+        ClassificationRequest(message="Please connect me with a human support agent."),
+        classification(),
+        setup["context"],
+    )
+
+    assert result.status == "handoff_required"
+    assert_no_calls(setup)
+
+
+def test_model_escalation_prevents_tools(setup):
+    result = router(setup).execute(
+        setup["request"],
+        classification("escalate", (EscalationFlag.REFUND_ACTION,)),
+        setup["context"],
+    )
+
+    assert result.status == "handoff_required"
+    assert_no_calls(setup)
+
+
+def test_clarification_prevents_tools(setup):
+    result = router(setup).execute(
+        setup["request"], classification("clarify"), setup["context"]
+    )
+
+    assert result.status == "clarification_required"
+    assert_no_calls(setup)
+
+
+def test_history_is_explicit_bounded_and_runs_first(setup):
+    context = setup["context"].model_copy(update={"include_history": True})
+    calls = Mock()
+    calls.attach_mock(setup["history"], "history")
+    calls.attach_mock(setup["subscription"], "subscription")
+
+    result = router(setup).execute(
+        setup["request"], classification("account_lookup"), context
+    )
+
+    assert result.status == "tools_completed"
+    assert result.attempted_tools == (
+        ToolName.HISTORY,
+        ToolName.SUBSCRIPTION,
+    )
+    assert [call[0] for call in calls.mock_calls] == [
+        "history.lookup",
+        "subscription.lookup",
+    ]
+    passed_context, query = setup["history"].lookup.call_args.args
+    assert passed_context.ticket_id == context.ticket_id
+    assert query.limit == 5
+
+
+def test_whole_plan_budget_checked_before_any_call(setup):
+    context = setup["context"].model_copy(update={"include_history": True})
+    result = router(setup, max_calls=1).execute(
+        setup["request"], classification("account_lookup"), context
+    )
+
+    assert result.reason == "budget_exceeded"
+    assert result.attempted_tools == ()
+    assert_no_calls(setup)
+
+
+def test_zero_budget_blocks_primary_tool(setup):
+    result = router(setup, max_calls=0).execute(
+        setup["request"], classification(), setup["context"]
+    )
+    assert result.reason == "budget_exceeded"
+    assert_no_calls(setup)
+
+
+@pytest.mark.parametrize("budget", [-1, 3, True, "2", 1.5])
+def test_invalid_budget_rejected(setup, budget):
+    with pytest.raises(ValueError):
+        router(setup, max_calls=budget)
+
+
+def test_exception_stops_execution_without_retry_or_details(setup):
+    context = setup["context"].model_copy(update={"include_history": True})
+    setup["history"].lookup.side_effect = RuntimeError("secret SQL text")
+
+    result = router(setup).execute(
+        setup["request"], classification("account_lookup"), context
+    )
+
+    assert result.reason == "tool_exception"
+    assert result.attempted_tools == (ToolName.HISTORY,)
+    setup["history"].lookup.assert_called_once()
+    setup["subscription"].lookup.assert_not_called()
+    assert "secret" not in result.model_dump_json()
+
+
+def test_typed_failure_does_not_fall_back_to_public_documents(setup):
+    setup["subscription"].lookup.return_value = SubscriptionLookupFailure(
+        code="access_denied"
+    )
+    result = router(setup).execute(
+        setup["request"],
+        classification("account_lookup"),
+        setup["context"],
+    )
+
+    assert result.reason == "tool_failed"
+    assert result.subscription is None
+    setup["retriever"].retrieve.assert_not_called()
+    setup["subscription"].lookup.assert_called_once()
+
+
+def test_retrieval_unavailable_is_not_empty_success(setup):
+    setup["retriever"].retrieve.return_value = RetrievalUnavailable(
+        query=setup["request"].message,
+        reason="database_unavailable",
+    )
+    result = router(setup).execute(setup["request"], classification(), setup["context"])
+    assert result.reason == "tool_failed"
+    assert result.retrieval is None
+
+
+def test_cross_customer_subscription_is_rejected(setup):
+    setup["subscription"].lookup.return_value["subscription"]["customer_id"] = str(
+        uuid4()
+    )
+
+    result = router(setup).execute(
+        setup["request"],
+        classification("account_lookup"),
+        setup["context"],
+    )
+
+    assert result.reason == "invalid_tool_result"
+    assert result.subscription is None
+
+
+def test_cross_customer_history_blocks_remaining_tools(setup):
+    context = setup["context"].model_copy(update={"include_history": True})
+    setup["history"].lookup.return_value = TicketHistorySuccess(
+        customer_id=uuid4(),
+        items=(),
+        has_more=False,
+        observed_at=datetime.now(timezone.utc),
+    )
+
+    result = router(setup).execute(setup["request"], classification(), context)
+
+    assert result.reason == "invalid_tool_result"
+    setup["retriever"].retrieve.assert_not_called()
+
+
+def test_mismatched_retrieval_query_is_rejected(setup):
+    setup["retriever"].retrieve.return_value = RetrievalEmpty(
+        query="A different question",
+        profile_id="a" * 64,
+        reason="no_active_documents",
+    )
+    result = router(setup).execute(setup["request"], classification(), setup["context"])
+    assert result.reason == "invalid_tool_result"
+
+
+def test_successful_history_is_not_exposed_after_later_failure(setup):
+    context = setup["context"].model_copy(update={"include_history": True})
+    setup["subscription"].lookup.return_value = SubscriptionLookupFailure(
+        code="database_unavailable"
+    )
+
+    result = router(setup).execute(
+        setup["request"], classification("account_lookup"), context
+    )
+
+    assert result.reason == "tool_failed"
+    assert result.history is None
+    assert result.subscription is None
+    assert len(result.attempted_tools) == 2
+
+
+def test_extra_model_tool_instruction_is_rejected(setup):
+    payload = classification().model_dump()
+    payload["tool_name"] = "cancel_subscription"
+
+    result = router(setup).execute(setup["request"], payload, setup["context"])
+
+    assert result.reason == "invalid_request"
+    assert_no_calls(setup)
+
+
+def test_invalid_context_is_rejected_before_tools(setup):
+    payload = setup["context"].model_dump()
+    payload["include_history"] = "true"
+
+    result = router(setup).execute(setup["request"], classification(), payload)
+
+    assert result.reason == "invalid_request"
+    assert_no_calls(setup)
+
+
+@pytest.mark.parametrize("output", [None, {}, {"status": "invented"}])
+def test_malformed_tool_output_is_rejected(setup, output):
+    setup["retriever"].retrieve.return_value = output
+
+    result = router(setup).execute(setup["request"], classification(), setup["context"])
+
+    assert result.reason == "invalid_tool_result"
+    assert result.retrieval is None

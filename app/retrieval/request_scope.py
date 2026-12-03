@@ -16,7 +16,7 @@ PAYMENT_FACT = re.compile(
 
 ACCOUNT_STATE_PATTERNS = (
     re.compile(
-        r"\b(?:what|which)\s+plan\s+"
+        r"\b(?:what|which)\s+(?:subscription\s+)?plan\s+"
         r"(?:am\s+i|are\s+we)\s+(?:currently\s+)?on\b",
         re.IGNORECASE,
     ),
