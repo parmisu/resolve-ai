@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 from unittest.mock import Mock
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from app.agents.classification_policy import ClassificationContext
@@ -9,6 +10,10 @@ from app.agents.classification_schemas import (
     ClassificationRequest,
     ClassificationResult,
     EscalationFlag,
+)
+from app.agents.tool_recovery import (
+    ResilientPolicyToolRouter,
+    ToolRecoveryPolicy,
 )
 from app.agents.tool_routing import (
     PolicyToolRouter,
@@ -365,3 +370,319 @@ def test_malformed_tool_output_is_rejected(setup, output):
 
     assert result.reason == "invalid_tool_result"
     assert result.retrieval is None
+
+
+class FakeRecoveryClock:
+    def __init__(self):
+        self.now = 0.0
+        self.delays = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, delay):
+        self.delays.append(delay)
+        self.now += delay
+
+
+def recovery_router(setup, clock, **policy):
+    return ResilientPolicyToolRouter(
+        retriever=setup["retriever"],
+        subscription=setup["subscription"],
+        history=setup["history"],
+        policy=ToolRecoveryPolicy(**policy),
+        clock=clock,
+        sleeper=clock.sleep,
+    )
+
+
+def test_recovery_retries_explicit_database_timeout_then_succeeds(setup):
+    clock = FakeRecoveryClock()
+    success = setup["subscription"].lookup.return_value
+    setup["subscription"].lookup.side_effect = [
+        SubscriptionLookupFailure(code="database_timeout"),
+        success,
+    ]
+
+    result = recovery_router(setup, clock).execute(
+        setup["request"],
+        classification("account_lookup"),
+        setup["context"],
+    )
+
+    assert result.outcome.status == "tools_completed"
+    assert result.attempts_used == 2
+    assert result.fallback_route == "none"
+    assert len(result.errors) == 1
+    assert result.errors[0].source_code == "database_timeout"
+    assert result.errors[0].retryable is True
+    assert clock.delays == [0.25]
+    setup["subscription"].lookup.assert_called()
+    assert setup["subscription"].lookup.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [
+        httpx.ReadTimeout("secret timeout details"),
+        httpx.ConnectError("secret connection details"),
+        TimeoutError("secret operation details"),
+    ],
+)
+def test_recovery_retries_explicit_transport_failures(setup, exception):
+    clock = FakeRecoveryClock()
+    success = setup["retriever"].retrieve.return_value
+    setup["retriever"].retrieve.side_effect = [exception, success]
+
+    result = recovery_router(setup, clock).execute(
+        setup["request"], classification(), setup["context"]
+    )
+
+    assert result.outcome.status == "tools_completed"
+    assert result.attempts_used == 2
+    assert "secret" not in result.model_dump_json()
+
+
+def test_recovery_exhausted_timeout_routes_to_human_review(setup):
+    clock = FakeRecoveryClock()
+    setup["subscription"].lookup.return_value = SubscriptionLookupFailure(
+        code="database_timeout"
+    )
+
+    result = recovery_router(setup, clock).execute(
+        setup["request"],
+        classification("account_lookup"),
+        setup["context"],
+    )
+
+    assert result.outcome.status == "failed"
+    assert result.fallback_route == "human_review"
+    assert result.attempts_used == 2
+    assert len(result.errors) == 2
+    assert result.outcome.subscription is None
+    assert setup["subscription"].lookup.call_count == 2
+    setup["retriever"].retrieve.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("code", "fallback"),
+    [
+        ("access_denied", "stop"),
+        ("invalid_request", "stop"),
+        ("environment_not_allowed", "stop"),
+        ("subscription_not_found", "human_review"),
+        ("database_unavailable", "human_review"),
+        ("invalid_subscription_data", "human_review"),
+    ],
+)
+def test_recovery_does_not_retry_non_transient_tool_errors(setup, code, fallback):
+    clock = FakeRecoveryClock()
+    setup["subscription"].lookup.return_value = SubscriptionLookupFailure(code=code)
+
+    result = recovery_router(setup, clock).execute(
+        setup["request"],
+        classification("account_lookup"),
+        setup["context"],
+    )
+
+    assert result.attempts_used == 1
+    assert result.fallback_route == fallback
+    assert result.errors[0].source_code == code
+    assert result.errors[0].retryable is False
+    assert clock.delays == []
+    setup["subscription"].lookup.assert_called_once()
+    setup["retriever"].retrieve.assert_not_called()
+
+
+def test_recovery_does_not_retry_ambiguous_embedding_failure(setup):
+    clock = FakeRecoveryClock()
+    setup["retriever"].retrieve.return_value = RetrievalUnavailable(
+        query=setup["request"].message,
+        reason="embedding_unavailable",
+    )
+
+    result = recovery_router(setup, clock).execute(
+        setup["request"], classification(), setup["context"]
+    )
+
+    assert result.attempts_used == 1
+    assert result.fallback_route == "human_review"
+    assert result.errors[0].retryable is False
+
+
+def test_recovery_preserves_empty_without_retry(setup):
+    clock = FakeRecoveryClock()
+
+    result = recovery_router(setup, clock).execute(
+        setup["request"], classification(), setup["context"]
+    )
+
+    assert result.outcome.status == "tools_completed"
+    assert result.outcome.retrieval.status == "empty"
+    assert result.attempts_used == 1
+    assert result.errors == ()
+    assert clock.delays == []
+
+
+def test_recovery_does_not_rerun_successful_history(setup):
+    clock = FakeRecoveryClock()
+    context = setup["context"].model_copy(update={"include_history": True})
+    success = setup["subscription"].lookup.return_value
+    setup["subscription"].lookup.side_effect = [
+        SubscriptionLookupFailure(code="database_timeout"),
+        success,
+    ]
+
+    result = recovery_router(setup, clock).execute(
+        setup["request"], classification("account_lookup"), context
+    )
+
+    assert result.outcome.status == "tools_completed"
+    assert result.attempts_used == 3
+    setup["history"].lookup.assert_called_once()
+    assert setup["subscription"].lookup.call_count == 2
+
+
+def test_recovery_enforces_total_budget_without_partial_results(setup):
+    clock = FakeRecoveryClock()
+    context = setup["context"].model_copy(update={"include_history": True})
+    setup["subscription"].lookup.return_value = SubscriptionLookupFailure(
+        code="database_timeout"
+    )
+
+    result = recovery_router(setup, clock, max_total_attempts=2).execute(
+        setup["request"], classification("account_lookup"), context
+    )
+
+    assert result.outcome.reason == "budget_exceeded"
+    assert result.attempts_used == 2
+    assert result.errors[-1].code == "attempt_budget_exhausted"
+    assert result.outcome.history is None
+    assert result.outcome.subscription is None
+    setup["history"].lookup.assert_called_once()
+    setup["subscription"].lookup.assert_called_once()
+
+
+def test_recovery_preflights_whole_plan(setup):
+    clock = FakeRecoveryClock()
+    context = setup["context"].model_copy(update={"include_history": True})
+
+    result = recovery_router(setup, clock, max_total_attempts=1).execute(
+        setup["request"], classification(), context
+    )
+
+    assert result.outcome.reason == "budget_exceeded"
+    assert result.attempts_used == 0
+    assert_no_calls(setup)
+
+
+def test_recovery_discards_success_returned_after_deadline(setup):
+    clock = FakeRecoveryClock()
+    success = setup["subscription"].lookup.return_value
+
+    def slow_lookup(context):
+        clock.now += 2.0
+        return success
+
+    setup["subscription"].lookup.side_effect = slow_lookup
+
+    result = recovery_router(setup, clock, execution_budget_seconds=1.0).execute(
+        setup["request"],
+        classification("account_lookup"),
+        setup["context"],
+    )
+
+    assert result.errors[-1].code == "deadline_exceeded"
+    assert result.fallback_route == "human_review"
+    assert result.attempts_used == 1
+    assert result.outcome.subscription is None
+    assert clock.delays == []
+
+
+def test_recovery_does_not_retry_after_backoff_consumes_deadline(setup):
+    clock = FakeRecoveryClock()
+    setup["subscription"].lookup.return_value = SubscriptionLookupFailure(
+        code="database_timeout"
+    )
+
+    result = recovery_router(
+        setup,
+        clock,
+        execution_budget_seconds=0.1,
+        retry_delay_seconds=0.25,
+    ).execute(
+        setup["request"],
+        classification("account_lookup"),
+        setup["context"],
+    )
+
+    assert result.errors[-1].code == "deadline_exceeded"
+    assert result.attempts_used == 1
+    assert clock.delays == [0.1]
+    setup["subscription"].lookup.assert_called_once()
+
+
+def test_recovery_stops_on_invalid_customer_result(setup):
+    clock = FakeRecoveryClock()
+    setup["subscription"].lookup.return_value["subscription"]["customer_id"] = str(
+        uuid4()
+    )
+
+    result = recovery_router(setup, clock).execute(
+        setup["request"],
+        classification("account_lookup"),
+        setup["context"],
+    )
+
+    assert result.outcome.reason == "invalid_tool_result"
+    assert result.fallback_route == "stop"
+    assert result.attempts_used == 1
+    assert clock.delays == []
+
+
+def test_recovery_sanitizes_unexpected_exception_without_retry(setup):
+    clock = FakeRecoveryClock()
+    setup["retriever"].retrieve.side_effect = RuntimeError("private token and SQL")
+
+    result = recovery_router(setup, clock).execute(
+        setup["request"], classification(), setup["context"]
+    )
+
+    assert result.errors[-1].code == "tool_exception"
+    assert result.errors[-1].retryable is False
+    assert result.attempts_used == 1
+    assert "private" not in result.model_dump_json()
+    assert clock.delays == []
+
+
+@pytest.mark.parametrize("route", ["clarify", "escalate"])
+def test_recovery_preserves_no_tool_policy_routes(setup, route):
+    clock = FakeRecoveryClock()
+    flags = (EscalationFlag.REFUND_ACTION,) if route == "escalate" else ()
+
+    result = recovery_router(setup, clock).execute(
+        setup["request"],
+        classification(route, flags),
+        setup["context"],
+    )
+
+    assert result.attempts_used == 0
+    assert result.errors == ()
+    assert_no_calls(setup)
+
+
+def test_recovery_one_attempt_policy_disables_retry(setup):
+    clock = FakeRecoveryClock()
+    setup["subscription"].lookup.return_value = SubscriptionLookupFailure(
+        code="database_timeout"
+    )
+
+    result = recovery_router(setup, clock, max_attempts_per_tool=1).execute(
+        setup["request"],
+        classification("account_lookup"),
+        setup["context"],
+    )
+
+    assert result.attempts_used == 1
+    assert result.fallback_route == "human_review"
+    assert clock.delays == []
