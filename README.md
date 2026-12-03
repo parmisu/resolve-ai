@@ -859,3 +859,57 @@ guardrails and draft review must still be applied where appropriate.
 Authentication, ticket-version checks, workflow-wide budgets, persistent
 execution state, and end-to-end deadlines belong to later API and
 LangGraph integration.
+
+## Bounded tool recovery
+
+`ResilientPolicyToolRouter` extends the policy router with bounded recovery.
+The original `PolicyToolRouter` retains its single-attempt behavior.
+
+The recovery router defaults to:
+- Two attempts per tool, including the initial attempt.
+- Four total tool attempts per execution.
+- A 0.25-second delay before retrying.
+- A 180-second cooperative execution budget.
+
+Only explicit database timeouts and surfaced transport timeout or
+connection errors are retryable. Broad errors such as
+`database_unavailable` and `embedding_unavailable` are not automatically
+retried because their causes may not be transient.
+
+Access failures, invalid input, malformed results, missing subscriptions,
+and empty retrieval results are not retried.
+
+Successful tools are not rerun. The router reserves enough attempt budget
+for remaining tools and exposes no partial results after a failed run.
+
+### Structured errors and fallback
+
+Errors record a safe error code, tool name, cumulative attempts used,
+retry eligibility, and a validated source error code when available.
+Underlying exception messages are not returned.
+
+`retryable` describes eligibility; it does not guarantee another attempt
+when the attempt or time budget is exhausted.
+
+Fallback routes are:
+- `none`: normal completion or clarification.
+- `human_review`: escalation or a failure requiring review.
+- `stop`: invalid input, denied access, or invalid tool output.
+
+Fallback never invokes a different tool to bypass an access restriction
+or replace unavailable account facts with public documentation.
+
+These routes are workflow decisions. They do not persist escalation,
+create a review task, or deliver a customer response.
+
+### Timeout limitations
+
+The cooperative deadline is checked around tool calls and retry delays.
+Results arriving after the deadline are discarded.
+
+The router cannot forcibly cancel a synchronous call already in progress.
+Network and database adapters must retain their own operation timeouts.
+The execution budget is not a hard wall-clock response guarantee.
+
+Budgets apply per execution. Persistent workflow-wide accounting remains
+part of later orchestration integration.
