@@ -805,3 +805,57 @@ guaranteed to be free of sensitive information.
 
 The tool does not modify tickets or send messages. API and LangGraph
 integration remain separate work.
+
+## Policy-routed tool execution
+
+`PolicyToolRouter` applies the existing classification policy before
+executing a fixed allowlist of read-only tools.
+
+Routes:
+- `knowledge`: retrieve public knowledge-base evidence.
+- `account_lookup`: read the current ticket owner's subscription.
+- `clarify` and `escalate`: execute no tools.
+
+The application may explicitly request ticket history through
+`include_history`. When enabled, history runs first and remains scoped
+to the current ticket's customer.
+
+Identity, ticket ID, expected customer ID, and policy context must come
+from trusted application state. Model output cannot select tool names,
+customer identifiers, or result limits.
+
+### Deterministic execution limits
+
+- At most two tool attempts per router execution.
+- The complete plan is checked against the budget before any call.
+- No automatic retries or fallback to another tool.
+- Retrieval uses top_k=3 and min_similarity=0.5.
+- History is limited to five tickets.
+- Validated output is limited to 64,000 serialized bytes per tool.
+
+The output-size limit applies after the tool returns; it is not a
+network download limit.
+
+### Result validation and failures
+
+The router revalidates tool outputs and checks retrieval query matching,
+result bounds, and customer scope. History results must not contain
+duplicate ticket IDs or the current ticket.
+
+Exceptions, malformed outputs, and typed tool failures stop execution.
+Failed executions expose no partial results or underlying exception text.
+
+Empty retrieval results remain explicit empty results. Completing tool
+calls does not establish that evidence answers the question.
+
+### Integration boundaries
+
+All outcomes require human review. The router does not send replies,
+modify accounts, persist escalation, or approve actions.
+
+Historical messages remain untrusted content. Existing evidence
+guardrails and draft review must still be applied where appropriate.
+
+Authentication, ticket-version checks, workflow-wide budgets, persistent
+execution state, and end-to-end deadlines belong to later API and
+LangGraph integration.
