@@ -913,3 +913,23 @@ The execution budget is not a hard wall-clock response guarantee.
 
 Budgets apply per execution. Persistent workflow-wide accounting remains
 part of later orchestration integration.
+## Ticket audit trail
+
+Run `python -m alembic upgrade head` before starting a deployment with audit
+recording. PostgreSQL stores events in `ticket_audit_events`, indexed by
+ticket ID and recording time.
+
+- The ticket API records creation and closure with the actor, previous and
+  new status, and ticket version. The transition and its event commit together.
+- `ResilientPolicyToolRouter` records its start and final routing outcome,
+  plus a start and outcome for every tool attempt, including retries. A run
+  ID groups the events and is returned as `audit_run_id`. Attempt events
+  identify the tool, attempt numbers, elapsed milliseconds, and any safe error
+  codes. A start without an outcome indicates that completion was unrecorded.
+- Audit payloads are built from server metadata. Ticket text, tool inputs and
+  outputs, credentials, and exception messages are excluded.
+
+A tool audit write failure raises `AuditWriteError`. The router persists the
+start event before invoking a tool. Each execution has its own run ID.
+These events capture the ticket API and recovery router states. Persistent
+workflow replay and checkpoint transitions require a workflow runtime.

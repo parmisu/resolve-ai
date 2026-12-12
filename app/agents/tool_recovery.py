@@ -1,7 +1,9 @@
 """Bounded retries and explicit recovery routes for read-only tools."""
 
 import time
+from collections.abc import Callable
 from typing import Literal
+from uuid import UUID, uuid4
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -19,6 +21,8 @@ from app.agents.tool_routing import (
     ToolRoutingOutcome,
     plain_data,
 )
+from app.audit import persist_tool_event
+from app.models.audit import TicketAuditEvent
 
 
 class ToolRecoveryPolicy(BaseModel):
@@ -69,6 +73,7 @@ class RecoveredToolOutcome(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     outcome: ToolRoutingOutcome
+    audit_run_id: UUID | None = None
     attempts_used: int = Field(strict=True, ge=0, le=4)
     errors: tuple[ToolExecutionError, ...] = Field(default=(), max_length=8)
     fallback_route: Literal["none", "human_review", "stop"]
@@ -91,6 +96,7 @@ class ResilientPolicyToolRouter(PolicyToolRouter):
         policy: ToolRecoveryPolicy | None = None,
         clock=time.monotonic,
         sleeper=time.sleep,
+        audit_sink: Callable[[TicketAuditEvent], None] = persist_tool_event,
     ):
         super().__init__(
             retriever=retriever,
@@ -102,6 +108,7 @@ class ResilientPolicyToolRouter(PolicyToolRouter):
         self._recovery = ToolRecoveryPolicy.model_validate(plain_data(supplied_policy))
         self._clock = clock
         self._sleep = sleeper
+        self._audit_sink = audit_sink
 
     def execute(
         self,
@@ -115,6 +122,52 @@ class ResilientPolicyToolRouter(PolicyToolRouter):
         errors = []
         results = {}
         route = None
+        run_id = None
+
+        def audit(event_key, event_type, **details):
+            self._audit_sink(
+                TicketAuditEvent(
+                    ticket_id=context.ticket_id,
+                    run_id=run_id,
+                    event_key=event_key,
+                    event_type=event_type,
+                    details=details,
+                )
+            )
+
+        def complete(outcome, fallback):
+            if run_id is not None:
+                audit(
+                    "finished",
+                    "router_transition",
+                    from_state="running",
+                    to_state=outcome.status,
+                    route=route.value,
+                    reason=outcome.reason,
+                    fallback_route=fallback,
+                    attempts_used=attempts_used,
+                )
+            return RecoveredToolOutcome(
+                outcome=outcome,
+                audit_run_id=run_id,
+                attempts_used=attempts_used,
+                errors=tuple(errors),
+                fallback_route=fallback,
+            )
+
+        def finish_attempt(name, tool_attempt, started_at, *, status, problem=None):
+            audit(
+                f"attempt:{attempts_used}:finished",
+                "tool_attempt_finished",
+                tool=name.value,
+                tool_attempt=tool_attempt,
+                attempt=attempts_used,
+                duration_ms=max(0, round((self._clock() - started_at) * 1000)),
+                outcome=status,
+                error_code=problem.code if problem is not None else None,
+                source_code=problem.source_code if problem is not None else None,
+                retryable=problem.retryable if problem is not None else False,
+            )
 
         def error(code, tool=None, retryable=False, source_code=None):
             return ToolExecutionError(
@@ -128,16 +181,14 @@ class ResilientPolicyToolRouter(PolicyToolRouter):
         def failed(detail, fallback="human_review", reason="tool_failed"):
             if detail is not None:
                 errors.append(detail)
-            return RecoveredToolOutcome(
-                outcome=ToolRoutingOutcome(
+            return complete(
+                ToolRoutingOutcome(
                     status="failed",
                     reason=reason,
                     route=route,
                     attempted_tools=tuple(attempted_tools),
                 ),
-                attempts_used=attempts_used,
-                errors=tuple(errors),
-                fallback_route=fallback,
+                fallback,
             )
 
         try:
@@ -157,14 +208,23 @@ class ResilientPolicyToolRouter(PolicyToolRouter):
             )
 
         route = decision.route
+        run_id = uuid4()
+        audit(
+            "started",
+            "router_transition",
+            from_state=None,
+            to_state="running",
+            route=route.value,
+            actor_id=str(context.authenticated_user_id),
+        )
 
         if route in {
             ClassificationRoute.ESCALATE,
             ClassificationRoute.CLARIFY,
         }:
             escalating = route == ClassificationRoute.ESCALATE
-            return RecoveredToolOutcome(
-                outcome=ToolRoutingOutcome(
+            return complete(
+                ToolRoutingOutcome(
                     status=(
                         "handoff_required" if escalating else "clarification_required"
                     ),
@@ -175,8 +235,7 @@ class ResilientPolicyToolRouter(PolicyToolRouter):
                     ),
                     route=route,
                 ),
-                attempts_used=0,
-                fallback_route="human_review" if escalating else "none",
+                "human_review" if escalating else "none",
             )
 
         primary = (
@@ -213,6 +272,21 @@ class ResilientPolicyToolRouter(PolicyToolRouter):
                 fallback = "human_review"
                 result = None
 
+                audit(
+                    f"attempt:{attempts_used}:started",
+                    "tool_attempt_started",
+                    tool=name.value,
+                    tool_attempt=tool_attempt,
+                    attempt=attempts_used,
+                )
+                started_at = self._clock()
+                if started_at >= deadline:
+                    detail = error("deadline_exceeded", name)
+                    finish_attempt(
+                        name, tool_attempt, started_at, status="skipped", problem=detail
+                    )
+                    return failed(detail)
+
                 try:
                     raw = self._invoke(name, request, context)
                 except (httpx.TimeoutException, TimeoutError):
@@ -226,7 +300,11 @@ class ResilientPolicyToolRouter(PolicyToolRouter):
 
                 # Even a successful response is rejected if it arrived too late.
                 if self._clock() >= deadline:
-                    return failed(error("deadline_exceeded", name))
+                    detail = error("deadline_exceeded", name)
+                    finish_attempt(
+                        name, tool_attempt, started_at, status="error", problem=detail
+                    )
+                    return failed(detail)
 
                 if problem is None:
                     try:
@@ -237,14 +315,28 @@ class ResilientPolicyToolRouter(PolicyToolRouter):
                         TypeError,
                         AttributeError,
                     ):
+                        detail = error("invalid_tool_result", name)
+                        finish_attempt(
+                            name,
+                            tool_attempt,
+                            started_at,
+                            status="error",
+                            problem=detail,
+                        )
                         return failed(
-                            error("invalid_tool_result", name),
-                            fallback="stop",
-                            reason="invalid_tool_result",
+                            detail, fallback="stop", reason="invalid_tool_result"
                         )
 
                     if self._clock() >= deadline:
-                        return failed(error("deadline_exceeded", name))
+                        detail = error("deadline_exceeded", name)
+                        finish_attempt(
+                            name,
+                            tool_attempt,
+                            started_at,
+                            status="error",
+                            problem=detail,
+                        )
+                        return failed(detail)
 
                     if result.status in {"error", "unavailable"}:
                         source_code = (
@@ -268,9 +360,13 @@ class ResilientPolicyToolRouter(PolicyToolRouter):
                             fallback = "stop"
 
                 if problem is None:
+                    finish_attempt(name, tool_attempt, started_at, status=result.status)
                     results[name.value] = result
                     break
 
+                finish_attempt(
+                    name, tool_attempt, started_at, status="error", problem=problem
+                )
                 errors.append(problem)
 
                 if (
@@ -303,15 +399,13 @@ class ResilientPolicyToolRouter(PolicyToolRouter):
         if self._clock() >= deadline:
             return failed(error("deadline_exceeded"))
 
-        return RecoveredToolOutcome(
-            outcome=ToolRoutingOutcome(
+        return complete(
+            ToolRoutingOutcome(
                 status="tools_completed",
                 reason="tools_completed",
                 route=route,
                 attempted_tools=tuple(attempted_tools),
                 **results,
             ),
-            attempts_used=attempts_used,
-            errors=tuple(errors),
-            fallback_route="none",
+            "none",
         )

@@ -1,3 +1,4 @@
+from app.models.audit import TicketAuditEvent
 from app.models.embedding import KnowledgeEmbedding
 from app.models.identity import Customer, User
 from app.models.knowledge import IngestionRun, KnowledgeChunk, KnowledgeDocument
@@ -11,6 +12,7 @@ __all__ = [
     "KnowledgeDocument",
     "Subscription",
     "Ticket",
+    "TicketAuditEvent",
     "User",
     "KnowledgeEmbedding",
 ]

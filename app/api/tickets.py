@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.api.dependencies import CurrentUser, DatabaseSession
+from app.audit import record_ticket_transition
 from app.models import Customer, Ticket
 from app.models.enums import TicketCategory, TicketPriority, TicketStatus, UserRole
 from app.schemas import TicketClose, TicketCreate, TicketRead, TicketUpdate
@@ -54,6 +55,15 @@ def create_ticket(
         message=payload.message,
     )
     db.add(ticket)
+    db.flush()
+    record_ticket_transition(
+        db,
+        ticket_id=ticket.id,
+        actor_id=user.id,
+        previous=None,
+        current=ticket.status,
+        version=ticket.version,
+    )
     db.commit()
     db.refresh(ticket)
     return ticket
@@ -231,10 +241,20 @@ def close_ticket(
             detail="Only resolved tickets can be closed.",
         )
 
+    previous_status = ticket.status
     ticket.status = TicketStatus.CLOSED
     ticket.closed_at = datetime.now(timezone.utc)
 
     try:
+        db.flush()
+        record_ticket_transition(
+            db,
+            ticket_id=ticket.id,
+            actor_id=user.id,
+            previous=previous_status,
+            current=ticket.status,
+            version=ticket.version,
+        )
         db.commit()
     except StaleDataError:
         db.rollback()
