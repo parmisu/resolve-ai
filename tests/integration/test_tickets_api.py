@@ -1,18 +1,28 @@
 from datetime import datetime, timezone
-from uuid import uuid4
+from unittest.mock import Mock
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import create_engine, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
+from app import audit
+from app.agents.classification_policy import ClassificationContext
+from app.agents.classification_schemas import (
+    ClassificationRequest,
+    ClassificationResult,
+)
+from app.agents.tool_recovery import ResilientPolicyToolRouter
+from app.agents.tool_routing import ToolRoutingContext
 from app.api import dependencies
 from app.config import get_settings
 from app.database import get_db
 from app.main import app
-from app.models import Customer, Ticket, User
+from app.models import Customer, Ticket, TicketAuditEvent, User
 from app.models.enums import TicketStatus, UserRole
+from app.retrieval.schemas import RetrievalEmpty
 
 
 @pytest.fixture
@@ -359,3 +369,107 @@ def test_close_rejects_stale_version(api):
         json={"version": 2},
     )
     assert response.status_code == 409
+
+
+def test_ticket_creation_audits_open_status(api):
+    result = api["client"].post(
+        "/tickets", headers=headers(), json={"message": "Private ticket content"}
+    )
+    assert result.status_code == 201
+    ticket_id = UUID(result.json()["id"])
+    event = (
+        api["session"]
+        .scalars(
+            select(TicketAuditEvent).where(TicketAuditEvent.ticket_id == ticket_id)
+        )
+        .one()
+    )
+
+    assert event.event_type == "ticket_transition"
+    assert event.details == {
+        "actor_id": str(api["users"]["alex"].id),
+        "from_state": None,
+        "to_state": "open",
+        "ticket_version": 1,
+    }
+
+
+def test_rejected_and_repeated_close_do_not_create_audit_events(api):
+    path = f"/tickets/{api['resolved']}/close"
+    payload = {"version": 1}
+    client = api["client"]
+
+    assert client.post(path, headers=headers(), json=payload).status_code == 403
+    assert client.post(path, headers=headers("staff"), json=payload).status_code == 200
+    assert client.post(path, headers=headers("staff"), json=payload).status_code == 409
+
+    event = (
+        api["session"]
+        .scalars(
+            select(TicketAuditEvent).where(
+                TicketAuditEvent.ticket_id == UUID(api["resolved"])
+            )
+        )
+        .one()
+    )
+    assert event.details == {
+        "actor_id": str(api["users"]["staff"].id),
+        "from_state": "resolved",
+        "to_state": "closed",
+        "ticket_version": 2,
+    }
+
+
+def test_recovery_persists_audit_trail_for_the_ticket(api, monkeypatch):
+    session = api["session"]
+    monkeypatch.setattr(
+        audit,
+        "SessionLocal",
+        sessionmaker(bind=session.get_bind(), join_transaction_mode="create_savepoint"),
+    )
+    ticket_id = UUID(api["open"])
+    requester = api["users"]["alex"]
+    message = "How do I invite a teammate?"
+    retriever = Mock()
+    retriever.retrieve.return_value = RetrievalEmpty(
+        query=message,
+        profile_id="a" * 64,
+        reason="no_active_documents",
+    )
+    router = ResilientPolicyToolRouter(
+        retriever=retriever,
+        subscription=Mock(),
+        history=Mock(),
+    )
+
+    result = router.execute(
+        ClassificationRequest(message=message),
+        ClassificationResult(
+            category="product_guidance",
+            priority="normal",
+            route_suggestion="knowledge",
+            escalation_flags=(),
+            rationale="Synthetic example.",
+        ),
+        ToolRoutingContext(
+            authenticated_user_id=requester.id,
+            ticket_id=ticket_id,
+            expected_customer_id=api["customers"]["alex"].id,
+            policy=ClassificationContext(
+                existing_mandatory_escalation=False, required_flags=()
+            ),
+        ),
+    )
+
+    events = session.scalars(
+        select(TicketAuditEvent).where(TicketAuditEvent.run_id == result.audit_run_id)
+    ).all()
+    assert result.audit_run_id is not None
+    assert len(events) == 4
+    assert {event.ticket_id for event in events} == {ticket_id}
+    details = {event.event_key: event.details for event in events}
+    assert details["started"]["actor_id"] == str(requester.id)
+    assert details["attempt:1:started"]["tool"] == "retrieval"
+    assert details["attempt:1:finished"]["outcome"] == "empty"
+    assert details["finished"]["to_state"] == "tools_completed"
+    assert message not in repr(details)

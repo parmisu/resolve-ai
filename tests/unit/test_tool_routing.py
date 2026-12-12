@@ -20,6 +20,7 @@ from app.agents.tool_routing import (
     ToolName,
     ToolRoutingContext,
 )
+from app.audit import AuditWriteError
 from app.retrieval.schemas import RetrievalEmpty, RetrievalUnavailable
 from app.tools.subscription_schemas import SubscriptionLookupFailure
 from app.tools.ticket_history_schemas import TicketHistorySuccess
@@ -393,6 +394,7 @@ def recovery_router(setup, clock, **policy):
         policy=ToolRecoveryPolicy(**policy),
         clock=clock,
         sleeper=clock.sleep,
+        audit_sink=setup.setdefault("audit", Mock()),
     )
 
 
@@ -686,3 +688,61 @@ def test_recovery_one_attempt_policy_disables_retry(setup):
     assert result.attempts_used == 1
     assert result.fallback_route == "human_review"
     assert clock.delays == []
+
+
+def test_recovery_audits_each_attempt_with_ticket_and_run_ids(setup):
+    clock = FakeRecoveryClock()
+    success = setup["retriever"].retrieve.return_value
+    setup["retriever"].retrieve.side_effect = [TimeoutError("secret token"), success]
+
+    result = recovery_router(setup, clock).execute(
+        setup["request"], classification(), setup["context"]
+    )
+
+    events = [call.args[0] for call in setup["audit"].call_args_list]
+    assert [event.event_key for event in events] == [
+        "started",
+        "attempt:1:started",
+        "attempt:1:finished",
+        "attempt:2:started",
+        "attempt:2:finished",
+        "finished",
+    ]
+    assert result.audit_run_id is not None
+    assert {event.run_id for event in events} == {result.audit_run_id}
+    assert {event.ticket_id for event in events} == {setup["context"].ticket_id}
+    assert events[2].details["error_code"] == "dependency_timeout"
+    assert events[4].details["outcome"] == "empty"
+    assert events[-1].details["to_state"] == "tools_completed"
+    assert "secret token" not in repr([event.details for event in events])
+    assert setup["request"].message not in repr([event.details for event in events])
+
+
+def test_recovery_does_not_invoke_tool_if_attempt_start_cannot_be_audited(setup):
+    setup["audit"] = Mock(
+        side_effect=[None, AuditWriteError("Could not persist ticket audit event.")]
+    )
+
+    with pytest.raises(AuditWriteError):
+        recovery_router(setup, FakeRecoveryClock()).execute(
+            setup["request"], classification(), setup["context"]
+        )
+
+    assert_no_calls(setup)
+
+
+def test_audit_write_does_not_allow_tool_to_start_after_deadline(setup):
+    clock = FakeRecoveryClock()
+
+    def record(event):
+        if event.event_type == "tool_attempt_started":
+            clock.now += 2
+
+    setup["audit"] = Mock(side_effect=record)
+    result = recovery_router(setup, clock, execution_budget_seconds=1).execute(
+        setup["request"], classification(), setup["context"]
+    )
+
+    assert_no_calls(setup)
+    assert result.errors[-1].code == "deadline_exceeded"
+    assert setup["audit"].call_args_list[-2].args[0].details["outcome"] == "skipped"
