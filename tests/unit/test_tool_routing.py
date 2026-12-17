@@ -23,7 +23,7 @@ from app.agents.tool_routing import (
 from app.audit import AuditWriteError
 from app.retrieval.schemas import RetrievalEmpty, RetrievalUnavailable
 from app.tools.subscription_schemas import SubscriptionLookupFailure
-from app.tools.ticket_history_schemas import TicketHistorySuccess
+from app.tools.ticket_history_schemas import TicketHistoryFailure, TicketHistorySuccess
 
 
 def classification(route="knowledge", flags=()):
@@ -746,3 +746,81 @@ def test_audit_write_does_not_allow_tool_to_start_after_deadline(setup):
     assert_no_calls(setup)
     assert result.errors[-1].code == "deadline_exceeded"
     assert setup["audit"].call_args_list[-2].args[0].details["outcome"] == "skipped"
+
+
+@pytest.mark.parametrize(
+    ("code", "fallback"),
+    [("access_denied", "stop"), ("database_unavailable", "human_review")],
+)
+def test_recovery_stops_at_nonretryable_history_failure(setup, code, fallback):
+    context = setup["context"].model_copy(update={"include_history": True})
+    history = setup["history"].lookup
+    history.return_value = TicketHistoryFailure(code=code)
+
+    result = recovery_router(setup, FakeRecoveryClock()).execute(
+        setup["request"], classification("account_lookup"), context
+    )
+
+    assert result.outcome.status == "failed"
+    assert result.fallback_route == fallback
+    assert result.outcome.attempted_tools == (ToolName.HISTORY,)
+    assert result.attempts_used == 1
+    assert result.outcome.history is None
+    assert result.outcome.subscription is None
+    assert result.errors[-1].source_code == code
+    assert result.errors[-1].retryable is False
+    history.assert_called_once()
+    setup["subscription"].lookup.assert_not_called()
+    setup["retriever"].retrieve.assert_not_called()
+
+
+@pytest.mark.parametrize("final_success", [True, False], ids=["success", "exhausted"])
+def test_recovery_never_exceeds_four_attempts_with_two_tools(setup, final_success):
+    context = setup["context"].model_copy(update={"include_history": True})
+    history = setup["history"].lookup
+    subscription = setup["subscription"].lookup
+    history.side_effect = [
+        TicketHistoryFailure(code="database_timeout"),
+        history.return_value,
+    ]
+    timeout = SubscriptionLookupFailure(code="database_timeout")
+    subscription.side_effect = [
+        timeout,
+        subscription.return_value if final_success else timeout,
+    ]
+    clock = FakeRecoveryClock()
+
+    result = recovery_router(setup, clock).execute(
+        setup["request"], classification("account_lookup"), context
+    )
+
+    assert result.attempts_used == 4
+    assert result.outcome.attempted_tools == (ToolName.HISTORY, ToolName.SUBSCRIPTION)
+    assert history.call_count == subscription.call_count == 2
+    assert clock.delays == [0.25, 0.25]
+    setup["retriever"].retrieve.assert_not_called()
+    attempts = [
+        call.args[0].details
+        for call in setup["audit"].call_args_list
+        if call.args[0].event_type == "tool_attempt_started"
+    ]
+    assert [
+        (event["tool"], event["attempt"], event["tool_attempt"]) for event in attempts
+    ] == [
+        ("history", 1, 1),
+        ("history", 2, 2),
+        ("subscription", 3, 1),
+        ("subscription", 4, 2),
+    ]
+
+    if final_success:
+        assert result.outcome.status == "tools_completed"
+        assert result.fallback_route == "none"
+        assert result.outcome.history.status == "ok"
+        assert result.outcome.subscription.status == "ok"
+    else:
+        assert result.outcome.status == "failed"
+        assert result.fallback_route == "human_review"
+        assert result.errors[-1].code == "dependency_timeout"
+        assert result.outcome.history is None
+        assert result.outcome.subscription is None

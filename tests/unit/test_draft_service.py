@@ -1,9 +1,17 @@
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 
+from app.agents.classification_policy import ClassificationContext
+from app.agents.classification_schemas import (
+    ClassificationRequest,
+    ClassificationResult,
+)
+from app.agents.tool_recovery import ResilientPolicyToolRouter
+from app.agents.tool_routing import ToolName, ToolRoutingContext
 from app.retrieval.chunking import sha256_text
 from app.retrieval.draft_review import (
     DraftReview,
@@ -253,3 +261,64 @@ def test_supported_but_incomplete_answer_is_withheld(pipeline):
 
     assert result.reason == "review_rejected"
     assert result.requires_human_review is True
+
+
+@pytest.mark.parametrize("has_evidence", [True, False], ids=["supported", "empty"])
+def test_routed_retrieval_feeds_the_draft_guardrails(pipeline, has_evidence):
+    retrieval = pipeline.retrieval
+    if not has_evidence:
+        retrieval = RetrievalEmpty(
+            query=QUESTION,
+            profile_id="d" * 64,
+            reason="below_similarity_threshold",
+        )
+    retriever = Mock()
+    retriever.retrieve.return_value = retrieval
+    subscription = Mock()
+    history = Mock()
+    router = ResilientPolicyToolRouter(
+        retriever=retriever,
+        subscription=subscription,
+        history=history,
+        audit_sink=Mock(),
+    )
+    routed = router.execute(
+        ClassificationRequest(message=QUESTION),
+        ClassificationResult(
+            category="billing_and_subscription",
+            priority="normal",
+            route_suggestion="knowledge",
+            escalation_flags=(),
+            rationale="Published plan pricing.",
+        ),
+        ToolRoutingContext(
+            authenticated_user_id=uuid4(),
+            ticket_id=uuid4(),
+            expected_customer_id=uuid4(),
+            policy=ClassificationContext(
+                existing_mandatory_escalation=False, required_flags=()
+            ),
+        ),
+    )
+
+    assert routed.outcome.status == "tools_completed"
+    assert routed.outcome.attempted_tools == (ToolName.RETRIEVAL,)
+    assert routed.attempts_used == 1
+    assert routed.outcome.retrieval == retrieval
+    subscription.lookup.assert_not_called()
+    history.lookup.assert_not_called()
+
+    pipeline.retrieval = routed.outcome.retrieval
+    draft = run_pipeline(pipeline)
+    assert draft.requires_human_review is True
+    if has_evidence:
+        assert draft.status == "draft_ready"
+        assert draft.sources == pipeline.candidate.sources
+        assert draft.paragraphs[0].text == TEXT
+    else:
+        assert draft.status == "abstained"
+        assert draft.reason == "unsupported"
+        assert draft.evidence == ()
+        pipeline.assessor.assess.assert_not_called()
+        pipeline.generator.generate.assert_not_called()
+        pipeline.reviewer.review.assert_not_called()
