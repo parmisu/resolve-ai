@@ -237,6 +237,39 @@ an explicit authorized application action and a fresh input snapshot.
 
 ## Human approval and persistence
 
+The internal `ReviewWorkflow` implements the review boundary for a prepared
+`DraftReady` response or a refund, account change, or security handoff. Initialize
+its LangGraph tables once after installing the locked dependencies and applying
+the application migrations:
+
+```bash
+python -m app.agents.review_checkpoints
+```
+
+The setup command uses the configured PostgreSQL database and a dedicated
+`resolve_ai_checkpoints` schema. Run it again when upgrading the checkpointer
+package. Retain that schema when restarting the application.
+
+Open the service with `open_review_workflow()`. From trusted application code,
+pass the authenticated staff user ID, ticket ID, and version used to prepare
+the proposal to `start()`. It saves the proposal and returns `pending`. The
+returned item carries a run ID, expiry, and content hash. Staff can inspect it
+with `get()` from a fresh service instance and submit a `ReviewDecision` to
+`resume()` with the run ID and the reviewed hash.
+
+The service checks the current staff role and ticket version before accepting
+a decision. Its ticket lock serializes competing decisions. The proposal
+expires after 24 hours, and replaying the same accepted decision returns its
+stored outcome. An approved response ends at `approved_for_delivery`.
+Consequential proposals accept rejection or staff handoff. Checkpoint contents
+include draft text and citations, so database access and retention must follow
+ticket data policy.
+
+The runtime described below covers additional workflow integration, including
+ticket status changes, queue persistence, authenticated API entry points, and
+delivery. The implemented review service operates on checkpoint state.
+
+
 Use a persistent checkpointer for resumable execution. An in-memory
 checkpointer is acceptable only for isolated tests.
 
