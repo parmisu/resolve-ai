@@ -194,6 +194,7 @@ documentation alone.
 | record_failure | Failure recording completed or bounded fallback used | END |
 
 Deterministic safety rules take precedence over model suggestions.
+See the [escalation and evidence policy](escalation-policy.md) for case rules.
 At minimum, existing mandatory_escalation flags and explicit requests
 for refunds, account changes, or security intervention cannot be routed
 to autonomous action.
