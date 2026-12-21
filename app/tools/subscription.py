@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 from pydantic import ValidationError
-from sqlalchemy import and_, or_, select
+from sqlalchemy import select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
@@ -9,6 +9,7 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from app.config import get_settings
 from app.models import Customer, Subscription, Ticket, User
 from app.models.enums import UserRole
+from app.ticket_access import ticket_scope
 from app.tools.subscription_schemas import (
     SubscriptionLookupContext,
     SubscriptionLookupFailure,
@@ -46,12 +47,11 @@ class SyntheticSubscriptionTool:
         ticket = Ticket.__table__
         subscription = Subscription.__table__
 
-        permitted = or_(
-            and_(
-                requester.c.role == UserRole.CUSTOMER,
-                requester.c.id == customer.c.user_id,
-            ),
-            requester.c.role.in_([UserRole.SUPPORT_AGENT, UserRole.ADMINISTRATOR]),
+        permitted = ticket_scope(
+            actor_id=requester.c.id,
+            role=requester.c.role,
+            customer_user_id=customer.c.user_id,
+            assigned_agent_id=ticket.c.assigned_agent_id,
         )
 
         statement = (

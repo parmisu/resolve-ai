@@ -71,6 +71,7 @@ def data(monkeypatch):
 
             timestamp = datetime(2026, 11, 28, tzinfo=timezone.utc)
             current = Ticket(
+                assigned_agent_id=users["staff"].id,
                 id=UUID(int=100),
                 customer_id=customers["alex"].id,
                 message="Current question",
@@ -83,18 +84,21 @@ def data(monkeypatch):
                 created_at=timestamp - timedelta(days=1),
             )
             tied = Ticket(
+                assigned_agent_id=users["staff"].id,
                 id=UUID(int=2),
                 customer_id=customers["alex"].id,
                 message="Another question",
                 created_at=timestamp,
             )
             long = Ticket(
+                assigned_agent_id=users["staff"].id,
                 id=UUID(int=3),
                 customer_id=customers["alex"].id,
                 message="A" * 1001,
                 created_at=timestamp,
             )
             other = Ticket(
+                assigned_agent_id=users["staff"].id,
                 id=UUID(int=200),
                 customer_id=customers["sam"].id,
                 message="Private Sam message",
@@ -184,7 +188,8 @@ def test_authorized_customer_with_no_other_tickets_gets_empty_success(data):
 def test_staff_history_remains_scoped_to_ticket_customer(data, user):
     result = lookup(data, user=user)
     assert result.status == "ok"
-    assert tuple(item.ticket_id for item in result.items) == data["expected"]
+    expected = data["expected"][:2] if user == "staff" else data["expected"]
+    assert tuple(item.ticket_id for item in result.items) == expected
     assert "Private Sam message" not in result.model_dump_json()
 
 
@@ -322,3 +327,9 @@ def test_database_errors_are_typed_and_sanitized(monkeypatch, error, expected):
     assert result.code == expected
     assert "private" not in result.model_dump_json()
     assert "items" not in result.model_dump()
+
+
+def test_reviewer_cannot_anchor_history_to_unassigned_ticket(data):
+    result = lookup(data, "staff", ticket_id=data["expected"][-1])
+    assert result.code == "access_denied"
+    assert lookup(data, "admin", ticket_id=data["expected"][-1]).status == "ok"

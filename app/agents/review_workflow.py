@@ -11,12 +11,14 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
-from app.models import Ticket, User
-from app.models.enums import TicketStatus, UserRole
+from app.models import Customer, Ticket, User
+from app.models.enums import TicketStatus
 from app.retrieval.draft_schemas import DraftReady
+from app.ticket_access import REVIEW_ROLES, ticket_scope
 
 ReviewKind = Literal["response", "refund", "account_change", "security"]
 ReviewAction = Literal["approve", "reject", "handoff"]
@@ -146,17 +148,22 @@ class ReviewWorkflow:
         """Serialize reviews of the ticket against other reviews and ticket edits."""
         with self._session_factory() as session, session.begin():
             user = session.get(User, actor_id, with_for_update={"read": True})
-            if (
-                user is None
-                or not user.is_active
-                or user.role
-                not in {
-                    UserRole.SUPPORT_AGENT,
-                    UserRole.ADMINISTRATOR,
-                }
-            ):
+            if user is None or not user.is_active or user.role not in REVIEW_ROLES:
                 raise ReviewWorkflowError("access_denied")
-            ticket = session.get(Ticket, ticket_id, with_for_update=True)
+            ticket = session.scalar(
+                select(Ticket)
+                .join(Customer, Ticket.customer_id == Customer.id)
+                .where(
+                    Ticket.id == ticket_id,
+                    ticket_scope(
+                        actor_id=user.id,
+                        role=user.role,
+                        customer_user_id=Customer.user_id,
+                        assigned_agent_id=Ticket.assigned_agent_id,
+                    ),
+                )
+                .with_for_update(of=Ticket)
+            )
             if ticket is None:
                 raise ReviewWorkflowError("access_denied")
             yield ticket

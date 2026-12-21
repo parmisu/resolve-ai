@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 from pydantic import ValidationError
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
@@ -9,6 +9,7 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from app.config import get_settings
 from app.models import Customer, Ticket, User
 from app.models.enums import UserRole
+from app.ticket_access import ticket_scope
 from app.tools.ticket_history_schemas import (
     TicketHistoryContext,
     TicketHistoryFailure,
@@ -49,16 +50,15 @@ class SyntheticTicketHistoryTool:
         customer = Customer.__table__
         ticket = Ticket.__table__
 
-        permitted = or_(
-            and_(
-                requester.c.role == UserRole.CUSTOMER,
-                requester.c.id == customer.c.user_id,
-            ),
-            requester.c.role.in_([UserRole.SUPPORT_AGENT, UserRole.ADMINISTRATOR]),
+        permitted = ticket_scope(
+            actor_id=requester.c.id,
+            role=requester.c.role,
+            customer_user_id=customer.c.user_id,
+            assigned_agent_id=ticket.c.assigned_agent_id,
         )
 
         scope_statement = (
-            select(customer.c.id)
+            select(customer.c.id, requester.c.role)
             .select_from(
                 ticket.join(customer, ticket.c.customer_id == customer.c.id)
                 .join(owner, owner.c.id == customer.c.user_id)
@@ -88,14 +88,13 @@ class SyntheticTicketHistoryTool:
                     connection.exec_driver_sql("SET LOCAL statement_timeout = '5s'")
                     connection.exec_driver_sql("SET LOCAL lock_timeout = '2s'")
 
-                    customer_id = connection.execute(
-                        scope_statement
-                    ).scalar_one_or_none()
+                    scope = connection.execute(scope_statement).one_or_none()
 
-                    if customer_id is None:
+                    if scope is None:
                         # Do not reveal whether another customer's ticket exists.
                         return TicketHistoryFailure(code="access_denied")
 
+                    customer_id, role = scope
                     history_statement = (
                         select(
                             ticket.c.id.label("ticket_id"),
@@ -120,6 +119,11 @@ class SyntheticTicketHistoryTool:
                         )
                         .limit(query.limit + 1)
                     )
+
+                    if role == UserRole.SUPPORT_AGENT:
+                        history_statement = history_statement.where(
+                            ticket.c.assigned_agent_id == context.authenticated_user_id
+                        )
 
                     rows = connection.execute(history_statement).mappings().all()
 

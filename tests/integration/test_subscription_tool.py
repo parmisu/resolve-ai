@@ -71,6 +71,7 @@ def data(monkeypatch):
             session.flush()
 
             ticket = Ticket(
+                assigned_agent_id=staff.id,
                 customer_id=customer.id,
                 message="Which subscription do I have?",
             )
@@ -266,3 +267,13 @@ def test_database_failures_are_typed_and_sanitized(monkeypatch, exception, code)
     assert result.code == code
     assert "private" not in result.model_dump_json()
     assert "SELECT" not in result.model_dump_json()
+
+
+def test_reviewer_loses_subscription_scope_when_assignment_is_removed(data):
+    with Session(data["engine"]) as session:
+        session.get(Ticket, data["ticket"]).assigned_agent_id = None
+        session.commit()
+
+    assert lookup(data, "staff").code == "access_denied"
+    assert lookup(data, "alex").status == "ok"
+    assert lookup(data, "admin").status == "ok"

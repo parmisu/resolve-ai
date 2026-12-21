@@ -38,7 +38,11 @@ def review_db(monkeypatch):
         )
         session.add(customer)
         session.flush()
-        ticket = Ticket(customer_id=customer.id, message="How do I make a project?")
+        ticket = Ticket(
+            customer_id=customer.id,
+            assigned_agent_id=staff.id,
+            message="How do I make a project?",
+        )
         other_ticket = Ticket(customer_id=customer.id, message="Other issue")
         session.add_all([ticket, other_ticket])
         session.flush()
@@ -178,7 +182,7 @@ def test_review_blocks_unauthorized_cross_ticket_and_stale_decisions(review_db, 
         identity = dict(ticket_id=ticket_id, run_id=pending.item.run_id)
         with pytest.raises(ReviewWorkflowError, match="access_denied"):
             workflow.resume(actor_id=requester_id, **identity, decision=decision)
-        with pytest.raises(ReviewWorkflowError, match="review_not_found"):
+        with pytest.raises(ReviewWorkflowError, match="access_denied"):
             workflow.get(
                 actor_id=staff_id, ticket_id=other_id, run_id=pending.item.run_id
             )
@@ -324,3 +328,24 @@ def test_draft_edit_with_changed_source_leaves_review_pending(review_db, draft):
         assert rejected.reviewer_id == staff_id
         assert rejected.decided_at is not None
         assert rejected.approved_draft is None
+
+
+def test_reviewer_loses_pending_review_after_unassignment(review_db, draft):
+    open_workflow, session_factory, staff_id, _, ticket_id, _ = review_db
+    with open_workflow() as workflow:
+        pending = workflow.start(
+            actor_id=staff_id,
+            ticket_id=ticket_id,
+            ticket_version=1,
+            kind="response",
+            draft=draft,
+        )
+        identity = dict(
+            actor_id=staff_id, ticket_id=ticket_id, run_id=pending.item.run_id
+        )
+        with session_factory.begin() as session:
+            session.get(Ticket, ticket_id).assigned_agent_id = None
+        with pytest.raises(ReviewWorkflowError, match="access_denied"):
+            workflow.get(**identity)
+        with pytest.raises(ReviewWorkflowError, match="access_denied"):
+            workflow.resume(**identity, decision=decision_for(pending))
