@@ -5,15 +5,16 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from typing import Literal, NotRequired, TypedDict
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, interrupt
+from langgraph.types import Command, StateSnapshot, interrupt
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.agents.review_journal import ReviewJournal, ReviewOperation
 from app.database import SessionLocal
 from app.models import Customer, Ticket, User
 from app.models.enums import TicketStatus
@@ -132,6 +133,7 @@ class ReviewWorkflow:
         self,
         checkpointer: BaseCheckpointSaver,
         *,
+        journal: ReviewJournal,
         session_factory: Callable[[], Session] = SessionLocal,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -140,6 +142,7 @@ class ReviewWorkflow:
         graph.add_edge(START, "human_review")
         graph.add_edge("human_review", END)
         self._graph = graph.compile(checkpointer=checkpointer)
+        self._journal = journal
         self._session_factory = session_factory
         self._clock = clock
 
@@ -172,17 +175,68 @@ class ReviewWorkflow:
     def _config(run_id: UUID) -> dict:
         return {"configurable": {"thread_id": f"ticket-review:{run_id}"}}
 
-    def _read(self, run_id: UUID, ticket_id: UUID):
+    def _load(
+        self, run_id: UUID, ticket_id: UUID
+    ) -> tuple[ReviewItem, StateSnapshot, ReviewOperation | None]:
+        operation = self._journal.get(run_id)
         snapshot = self._graph.get_state(self._config(run_id))
-        if not snapshot.values or "item_json" not in snapshot.values:
+        checkpoint_item = snapshot.values.get("item_json")
+        item_json = operation.item_json if operation is not None else checkpoint_item
+        if item_json is None:
             raise ReviewWorkflowError("review_not_found")
-        item = ReviewItem.model_validate_json(snapshot.values["item_json"])
+        item = ReviewItem.model_validate_json(item_json)
         if item.ticket_id != ticket_id or item.run_id != run_id:
             raise ReviewWorkflowError("review_not_found")
-        return item, snapshot
+        if checkpoint_item is not None and checkpoint_item != item_json:
+            raise ReviewWorkflowError("review_checkpoint_mismatch")
+        return item, snapshot, operation
+
+    def _reach_interrupt(
+        self, item: ReviewItem, snapshot: StateSnapshot
+    ) -> StateSnapshot:
+        if snapshot.interrupts or "decision_json" in snapshot.values:
+            return snapshot
+        config = self._config(item.run_id)
+        if "item_json" not in snapshot.values:
+            self._graph.invoke(
+                {"item_json": item.model_dump_json(round_trip=True)},
+                config,
+                durability="sync",
+            )
+        elif snapshot.next:
+            # Resume scheduled graph work without supplying a human decision.
+            self._graph.invoke(None, config, durability="sync")
+        return self._graph.get_state(config)
+
+    def _finish_decision(
+        self,
+        item: ReviewItem,
+        snapshot: StateSnapshot,
+        operation: ReviewOperation,
+        actor_id: UUID,
+    ) -> ReviewOutcome:
+        if operation.reviewer_id != actor_id:
+            raise ReviewWorkflowError("review_already_decided")
+        if not snapshot.interrupts:
+            return self._outcome(item, snapshot)
+        if operation.decision_json is None or operation.decided_at is None:
+            raise ReviewWorkflowError("review_incomplete")
+        config = self._config(item.run_id)
+        self._graph.invoke(
+            Command(
+                resume={
+                    "decision_json": operation.decision_json,
+                    "reviewer_id": str(operation.reviewer_id),
+                    "decided_at": operation.decided_at.isoformat(),
+                }
+            ),
+            config,
+            durability="sync",
+        )
+        return self._outcome(item, self._graph.get_state(config))
 
     @staticmethod
-    def _outcome(item: ReviewItem, snapshot) -> ReviewOutcome:
+    def _outcome(item: ReviewItem, snapshot: StateSnapshot) -> ReviewOutcome:
         if snapshot.interrupts:
             return ReviewOutcome(item=item, phase="pending")
         if "decision_json" not in snapshot.values:
@@ -221,7 +275,10 @@ class ReviewWorkflow:
             raise ReviewWorkflowError("invalid_proposal")
         item = ReviewItem.model_validate(
             {
-                "run_id": uuid4(),
+                "run_id": uuid5(
+                    NAMESPACE_URL,
+                    f"resolve-ai/ticket-review/{ticket_id}/{ticket_version}",
+                ),
                 "ticket_id": ticket_id,
                 "ticket_version": ticket_version,
                 "kind": kind,
@@ -233,18 +290,38 @@ class ReviewWorkflow:
         )
         with self._ticket(actor_id, ticket_id) as ticket:
             self._validate_ticket(ticket, item)
-            self._graph.invoke(
-                {"item_json": item.model_dump_json(round_trip=True)},
-                self._config(item.run_id),
-                durability="sync",
-            )
-            return self._outcome(*self._read(item.run_id, ticket_id))
+            self._journal.save_start(item.run_id, item.model_dump_json(round_trip=True))
+            stored, snapshot, operation = self._load(item.run_id, ticket_id)
+            if (item.kind, item.draft) != (stored.kind, stored.draft):
+                raise ReviewWorkflowError("review_start_conflict")
+            return self._recover(stored, snapshot, operation, actor_id)
 
     def get(self, *, actor_id: UUID, ticket_id: UUID, run_id: UUID) -> ReviewOutcome:
         with self._ticket(actor_id, ticket_id) as ticket:
-            item, snapshot = self._read(run_id, ticket_id)
+            item, snapshot, _ = self._load(run_id, ticket_id)
             self._validate_ticket(ticket, item)
             return self._outcome(item, snapshot)
+
+    def _recover(
+        self,
+        item: ReviewItem,
+        snapshot: StateSnapshot,
+        operation: ReviewOperation | None,
+        actor_id: UUID,
+    ) -> ReviewOutcome:
+        snapshot = self._reach_interrupt(item, snapshot)
+        if snapshot.interrupts and operation is not None and operation.decision_json:
+            return self._finish_decision(item, snapshot, operation, actor_id)
+        return self._outcome(item, snapshot)
+
+    def recover(
+        self, *, actor_id: UUID, ticket_id: UUID, run_id: UUID
+    ) -> ReviewOutcome:
+        """Restart scheduled work or finish the recorded decision for this review."""
+        with self._ticket(actor_id, ticket_id) as ticket:
+            item, snapshot, operation = self._load(run_id, ticket_id)
+            self._validate_ticket(ticket, item)
+            return self._recover(item, snapshot, operation, actor_id)
 
     def resume(
         self,
@@ -256,27 +333,37 @@ class ReviewWorkflow:
     ) -> ReviewOutcome:
         decision = ReviewDecision.model_validate(decision.model_dump(round_trip=True))
         with self._ticket(actor_id, ticket_id) as ticket:
-            item, snapshot = self._read(run_id, ticket_id)
+            item, snapshot, operation = self._load(run_id, ticket_id)
             self._validate_ticket(ticket, item)
+            snapshot = self._reach_interrupt(item, snapshot)
             outcome = self._outcome(item, snapshot)
             if outcome.phase != "pending":
                 if outcome.decision == decision and outcome.reviewer_id == actor_id:
                     return outcome
                 raise ReviewWorkflowError("review_already_decided")
+
+            if operation is not None and operation.decision_json is not None:
+                if (
+                    operation.reviewer_id != actor_id
+                    or ReviewDecision.model_validate_json(operation.decision_json)
+                    != decision
+                ):
+                    raise ReviewWorkflowError("review_already_decided")
+                return self._finish_decision(item, snapshot, operation, actor_id)
+
             decided_at = self._clock()
             if decided_at >= item.expires_at:
                 raise ReviewWorkflowError("review_expired")
             _validate_decision(item, decision)
 
-            self._graph.invoke(
-                Command(
-                    resume={
-                        "decision_json": decision.model_dump_json(round_trip=True),
-                        "reviewer_id": str(actor_id),
-                        "decided_at": decided_at.isoformat(),
-                    }
-                ),
-                self._config(run_id),
-                durability="sync",
-            )
-            return self._outcome(*self._read(run_id, ticket_id))
+            # Legacy checkpoints acquire a journal when their first decision arrives.
+            if operation is None:
+                self._journal.save_start(run_id, snapshot.values["item_json"])
+            if not self._journal.save_decision(
+                run_id, decision.model_dump_json(round_trip=True), actor_id, decided_at
+            ):
+                raise ReviewWorkflowError("review_already_decided")
+            recorded = self._journal.get(run_id)
+            if recorded is None:
+                raise ReviewWorkflowError("review_incomplete")
+            return self._finish_decision(item, snapshot, recorded, actor_id)

@@ -239,16 +239,17 @@ an explicit authorized application action and a fresh input snapshot.
 
 The internal `ReviewWorkflow` implements the review boundary for a prepared
 `DraftReady` response or a refund, account change, or security handoff. Initialize
-its LangGraph tables once after installing the locked dependencies and applying
-the application migrations:
+or upgrade the checkpoint schema after installing the locked dependencies and
+applying the application migrations:
 
 ```bash
 python -m app.agents.review_checkpoints
 ```
 
 The setup command uses the configured PostgreSQL database and a dedicated
-`resolve_ai_checkpoints` schema. Run it again when upgrading the checkpointer
-package. Retain that schema when restarting the application.
+`resolve_ai_checkpoints` schema. It also creates the `review_operations` journal
+for existing installations. Keep the checkpoint schema across restarts and apply
+the same access and retention rules to the journal and checkpoints.
 
 Open the service with `open_review_workflow()`. From trusted application code,
 pass the authenticated staff user ID, ticket ID, and version used to prepare
@@ -271,6 +272,26 @@ sources. The original proposal stays available for comparison. Read
 Consequential proposals accept rejection or staff handoff. Checkpoint contents
 include draft text and citations, so database access and retention must follow
 ticket data policy.
+
+### Restart recovery
+
+New reviews reuse a run ID for the same ticket and ticket version. Retry
+`start()` with the same proposal if the caller lost the run ID. A different
+proposal for that version conflicts with the stored request. Older reviews
+with random run IDs remain readable and resumable by their existing IDs.
+
+For a known run ID, call `recover()` with the authenticated actor and ticket
+ID. The service uses the persisted start record to initialize a missing
+checkpoint, runs scheduled graph work, or returns an existing outcome. A
+pause awaiting human input stays pending until a decision is accepted.
+
+An accepted decision is written to the journal before resuming LangGraph.
+If processing stops before completion, recovery uses the stored decision,
+reviewer ID, and timestamp. A conflicting decision is rejected, and an exact
+replay returns the existing result. The original reviewer must still have
+access to recover an unfinished decision, and each recovery checks the
+current ticket version. The ticket lock serializes these operations across
+processes.
 
 The runtime described below covers additional workflow integration, including
 ticket status changes, queue persistence, authenticated API entry points, and

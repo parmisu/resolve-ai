@@ -1,3 +1,7 @@
+import json
+import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import partial
@@ -349,3 +353,173 @@ def test_reviewer_loses_pending_review_after_unassignment(review_db, draft):
             workflow.get(**identity)
         with pytest.raises(ReviewWorkflowError, match="access_denied"):
             workflow.resume(**identity, decision=decision_for(pending))
+
+
+def crash_review_process(stage, *, staff_id, ticket_id, **payload):
+    script = """
+import json
+import os
+import sys
+from uuid import UUID
+
+from app.agents import review_checkpoints, review_workflow
+from langgraph.checkpoint.postgres import PostgresSaver
+from app.agents.review_workflow import ReviewDecision
+from app.retrieval.draft_schemas import DraftReady
+
+data = json.load(sys.stdin)
+review_checkpoints.CHECKPOINT_SCHEMA = data["schema"]
+stage = data["stage"]
+identity = {
+    "actor_id": UUID(data["staff_id"]),
+    "ticket_id": UUID(data["ticket_id"]),
+}
+
+if stage == "start_during_graph":
+    def stop_in_node(state):
+        os._exit(79)
+    review_workflow._human_review = stop_in_node
+
+if stage == "resume_after_node_write":
+    put_writes = PostgresSaver.put_writes
+    def stop_after_node_write(self, config, writes, task_id, task_path=""):
+        put_writes(self, config, writes, task_id, task_path)
+        if any(channel == "decision_json" for channel, _ in writes):
+            os._exit(79)
+    PostgresSaver.put_writes = stop_after_node_write
+
+with review_checkpoints.open_review_workflow() as workflow:
+    invoke = workflow._graph.invoke
+    if stage not in {"start_during_graph", "resume_after_node_write"}:
+        def interrupt_process(*args, **kwargs):
+            if stage == "resume_after_checkpoint":
+                invoke(*args, **kwargs)
+            os._exit(79)
+        workflow._graph.invoke = interrupt_process
+
+    if stage.startswith("start"):
+        workflow.start(
+            **identity,
+            ticket_version=1,
+            kind="response",
+            draft=DraftReady.model_validate(data["draft"]),
+        )
+    else:
+        workflow.resume(
+            **identity,
+            run_id=UUID(data["run_id"]),
+            decision=ReviewDecision.model_validate(data["decision"]),
+        )
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        input=json.dumps(
+            {
+                "stage": stage,
+                "schema": review_checkpoints.CHECKPOINT_SCHEMA,
+                "staff_id": str(staff_id),
+                "ticket_id": str(ticket_id),
+                **payload,
+            }
+        ),
+        env={**os.environ, "POSTGRES_DB": "resolve_ai_test"},
+        text=True,
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 79, result.stderr
+
+
+@pytest.mark.parametrize("stage", ["start_after_journal", "start_during_graph"])
+def test_start_recovers_after_process_exit_without_creating_another_run(
+    review_db, draft, stage
+):
+    open_workflow, _, staff_id, _, ticket_id, _ = review_db
+    crash_review_process(
+        stage,
+        staff_id=staff_id,
+        ticket_id=ticket_id,
+        draft=draft.model_dump(mode="json", round_trip=True),
+    )
+
+    with open_workflow() as workflow:
+        request = dict(
+            actor_id=staff_id,
+            ticket_id=ticket_id,
+            ticket_version=1,
+            kind="response",
+            draft=draft,
+        )
+        restored = workflow.start(**request)
+        assert restored.phase == "pending"
+        assert restored.item.draft == draft
+        history = list(
+            workflow._graph.get_state_history(workflow._config(restored.item.run_id))
+        )
+        assert workflow.start(**request) == restored
+        assert (
+            list(
+                workflow._graph.get_state_history(
+                    workflow._config(restored.item.run_id)
+                )
+            )
+            == history
+        )
+        edited = draft.model_copy(
+            update={
+                "paragraphs": (
+                    DraftParagraph(text="Different draft.", source_ids=("S1",)),
+                )
+            }
+        )
+        with pytest.raises(ReviewWorkflowError, match="review_start_conflict"):
+            workflow.start(**{**request, "draft": edited})
+
+
+@pytest.mark.parametrize(
+    "stage",
+    ["resume_after_journal", "resume_after_node_write", "resume_after_checkpoint"],
+)
+def test_accepted_decision_recovers_after_process_exit_without_reprocessing(
+    review_db, draft, stage
+):
+    open_workflow, _, staff_id, _, ticket_id, _ = review_db
+    with open_workflow() as workflow:
+        pending = workflow.start(
+            actor_id=staff_id,
+            ticket_id=ticket_id,
+            ticket_version=1,
+            kind="response",
+            draft=draft,
+        )
+    decision = decision_for(pending)
+    crash_review_process(
+        stage,
+        staff_id=staff_id,
+        ticket_id=ticket_id,
+        run_id=str(pending.item.run_id),
+        decision=decision.model_dump(mode="json", round_trip=True),
+    )
+    identity = dict(actor_id=staff_id, ticket_id=ticket_id, run_id=pending.item.run_id)
+    with open_workflow() as workflow:
+        recorded = workflow._journal.get(pending.item.run_id)
+        assert recorded.decided_at is not None
+        with pytest.raises(ReviewWorkflowError, match="review_already_decided"):
+            workflow.resume(**identity, decision=decision_for(pending, "reject"))
+
+        restored = workflow.recover(**identity)
+        assert restored.phase == "approved_for_delivery"
+        assert restored.decision == decision
+        assert restored.decided_at == recorded.decided_at
+        history = list(
+            workflow._graph.get_state_history(workflow._config(pending.item.run_id))
+        )
+        assert workflow.resume(**identity, decision=decision) == restored
+        assert workflow.recover(**identity) == restored
+        assert (
+            list(
+                workflow._graph.get_state_history(workflow._config(pending.item.run_id))
+            )
+            == history
+        )
