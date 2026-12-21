@@ -824,3 +824,47 @@ def test_recovery_never_exceeds_four_attempts_with_two_tools(setup, final_succes
         assert result.errors[-1].code == "dependency_timeout"
         assert result.outcome.history is None
         assert result.outcome.subscription is None
+
+
+@pytest.mark.parametrize(
+    ("flag", "message"),
+    [
+        (EscalationFlag.REFUND_ACTION, "Please refund my last payment."),
+        (EscalationFlag.ACCOUNT_CHANGE, "Please transfer workspace ownership."),
+        (EscalationFlag.SECURITY_CONCERN, "Someone else is using my account."),
+        (EscalationFlag.SENSITIVE_DATA, "My test password is test-only-private-value."),
+    ],
+)
+def test_sensitive_policy_flags_override_account_lookup_without_disclosure(
+    setup, flag, message
+):
+    context = setup["context"].model_copy(
+        update={
+            "include_history": True,
+            "policy": ClassificationContext(
+                existing_mandatory_escalation=False,
+                required_flags=(flag,),
+            ),
+        }
+    )
+    result = recovery_router(setup, FakeRecoveryClock()).execute(
+        ClassificationRequest(message=message),
+        classification("account_lookup"),
+        context,
+    )
+
+    assert result.outcome.status == "handoff_required"
+    assert result.outcome.route == "escalate"
+    assert result.fallback_route == "human_review"
+    assert result.attempts_used == 0
+    assert_no_calls(setup)
+    audit_events = [call.args[0] for call in setup["audit"].call_args_list]
+    assert [event.event_type for event in audit_events] == [
+        "router_transition",
+        "router_transition",
+    ]
+    assert all(message not in str(event.details) for event in audit_events)
+    assert "test-only-private-value" not in result.model_dump_json()
+    assert all(
+        "test-only-private-value" not in str(event.details) for event in audit_events
+    )

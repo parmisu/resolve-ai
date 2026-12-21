@@ -1,8 +1,10 @@
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from app.agents.classification_policy import ClassificationContext
@@ -25,6 +27,7 @@ from app.retrieval.draft_schemas import (
 )
 from app.retrieval.draft_service import prepare_draft, render_draft
 from app.retrieval.drafting import DraftCandidate, DraftGenerationError
+from app.retrieval.evidence import EVIDENCE_MODEL, OllamaEvidenceAssessor
 from app.retrieval.evidence_schemas import EvidenceAssessment, EvidenceQuote
 from app.retrieval.schemas import (
     Citation,
@@ -322,3 +325,71 @@ def test_routed_retrieval_feeds_the_draft_guardrails(pipeline, has_evidence):
         pipeline.assessor.assess.assert_not_called()
         pipeline.generator.generate.assert_not_called()
         pipeline.reviewer.review.assert_not_called()
+
+
+def test_conflicting_source_prices_abstain_before_draft_generation(pipeline):
+    first = pipeline.retrieval.hits[0]
+    conflicting_text = TEXT.replace("$39", "$49")
+    second = RetrievalHit(
+        text=conflicting_text,
+        similarity=0.95,
+        citation=first.citation.model_copy(
+            update={
+                "document_id": "TF-BILL-002",
+                "source_path": "data/knowledge_base/billing-and-refunds.md",
+                "chunk_id": "e" * 64,
+                "chunk_sha256": sha256_text(conflicting_text),
+                "body_char_end": len(conflicting_text),
+            }
+        ),
+    )
+    pipeline.retrieval = pipeline.retrieval.model_copy(update={"hits": (second, first)})
+
+    def respond_to_assessment(request):
+        payload = json.loads(request.content)
+        evidence = json.loads(payload["messages"][1]["content"])["evidence"]
+        assert [source["lines"][0]["text"] for source in evidence] == [
+            conflicting_text,
+            TEXT,
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "model": EVIDENCE_MODEL,
+                "done": True,
+                "done_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "verdict": "conflicting_evidence",
+                            "spans": [
+                                {
+                                    "chunk_id": source["chunk_id"],
+                                    "start_line": 1,
+                                    "end_line": 1,
+                                }
+                                for source in evidence
+                            ],
+                        }
+                    ),
+                },
+            },
+        )
+
+    handler = Mock(side_effect=respond_to_assessment)
+    with httpx.Client(
+        base_url="http://ollama.test",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        pipeline.assessor = OllamaEvidenceAssessor(client)
+        outcome = run_pipeline(pipeline)
+
+    assert outcome.status == "abstained"
+    assert outcome.reason == "conflicting_evidence"
+    assert outcome.requires_human_review is True
+    assert outcome.evidence == ()
+    assert "$39" not in outcome.message and "$49" not in outcome.message
+    handler.assert_called_once()
+    pipeline.generator.generate.assert_not_called()
+    pipeline.reviewer.review.assert_not_called()
