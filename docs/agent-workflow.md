@@ -259,8 +259,14 @@ with `get()` from a fresh service instance and submit a `ReviewDecision` to
 
 The service checks the current staff role and ticket version before accepting
 a decision. Its ticket lock serializes competing decisions. The proposal
-expires after 24 hours, and replaying the same accepted decision returns its
-stored outcome. An approved response ends at `approved_for_delivery`.
+expires after 24 hours. A final checkpoint stores the decision, authenticated
+reviewer ID, and server decision timestamp. Replaying the same accepted
+decision returns that checkpoint with its original timestamp. Older
+checkpoints may have an unknown decision timestamp.
+
+A response approval may include an edited draft using the proposal's cited
+sources. The original proposal stays available for comparison. Read
+`approved_draft` for the approved response, which uses the edit when supplied.
 Consequential proposals accept rejection or staff handoff. Checkpoint contents
 include draft text and citations, so database access and retention must follow
 ticket data policy.
