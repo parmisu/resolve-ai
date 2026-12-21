@@ -165,7 +165,9 @@ class ReviewWorkflow:
                         assigned_agent_id=Ticket.assigned_agent_id,
                     ),
                 )
-                .with_for_update(of=Ticket)
+                # FOR NO KEY UPDATE serializes changes while allowing the audit
+                # transaction to take the foreign key's KEY SHARE lock.
+                .with_for_update(of=Ticket, key_share=True)
             )
             if ticket is None:
                 raise ReviewWorkflowError("access_denied")
@@ -227,7 +229,9 @@ class ReviewWorkflow:
                 resume={
                     "decision_json": operation.decision_json,
                     "reviewer_id": str(operation.reviewer_id),
-                    "decided_at": operation.decided_at.isoformat(),
+                    "decided_at": operation.decided_at.astimezone(
+                        timezone.utc
+                    ).isoformat(),
                 }
             ),
             config,
@@ -360,7 +364,15 @@ class ReviewWorkflow:
             if operation is None:
                 self._journal.save_start(run_id, snapshot.values["item_json"])
             if not self._journal.save_decision(
-                run_id, decision.model_dump_json(round_trip=True), actor_id, decided_at
+                run_id,
+                decision.model_dump_json(round_trip=True),
+                actor_id,
+                decided_at,
+                ticket_id=item.ticket_id,
+                ticket_version=item.ticket_version,
+                decision_id=decision.decision_id,
+                action=decision.action,
+                draft_edited=decision.edited_draft is not None,
             ):
                 raise ReviewWorkflowError("review_already_decided")
             recorded = self._journal.get(run_id)

@@ -5,7 +5,8 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app import audit
@@ -557,3 +558,31 @@ def test_only_admin_can_grant_and_remove_review_access(api):
         == 200
     )
     assert client.get(path, headers=headers("staff")).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE ticket_audit_events SET event_type = 'test_change'",
+        "DELETE FROM ticket_audit_events",
+        "TRUNCATE ticket_audit_events",
+    ],
+)
+def test_database_rejects_mutation_of_ticket_audit_history(api, statement):
+    result = api["client"].post(
+        "/tickets", headers=headers(), json={"message": "Test audit history"}
+    )
+    assert result.status_code == 201
+    session = api["session"]
+
+    with pytest.raises(DBAPIError) as failure, session.begin_nested():
+        session.execute(text(statement))
+    assert failure.value.orig.sqlstate == "55000"
+
+    event = session.scalars(
+        select(TicketAuditEvent).where(
+            TicketAuditEvent.ticket_id == UUID(result.json()["id"])
+        )
+    ).one()
+    assert event.event_type == "ticket_transition"
+    assert event.details["to_state"] == "open"

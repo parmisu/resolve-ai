@@ -1,7 +1,11 @@
 """Internal persistence for ticket audit events."""
 
-from uuid import UUID
+from datetime import datetime, timezone
+from typing import Literal
+from uuid import UUID, uuid4
 
+from psycopg import Connection
+from psycopg.types.json import Json
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -11,7 +15,7 @@ from app.models.enums import TicketStatus
 
 
 class AuditWriteError(RuntimeError):
-    """The server could not persist the tool audit trail."""
+    """The server could not persist an audit event."""
 
 
 def record_ticket_transition(
@@ -46,3 +50,40 @@ def persist_tool_event(event: TicketAuditEvent) -> None:
             session.add(event)
     except SQLAlchemyError:
         raise AuditWriteError("Could not persist ticket audit event.") from None
+
+
+def record_review_decision(
+    connection: Connection,
+    *,
+    ticket_id: UUID,
+    run_id: UUID,
+    ticket_version: int,
+    decision_id: UUID,
+    reviewer_id: UUID,
+    action: Literal["approve", "reject", "handoff"],
+    decided_at: datetime,
+    draft_edited: bool,
+) -> None:
+    """Append only approved metadata within the caller's journal transaction."""
+    connection.execute(
+        """
+        INSERT INTO public.ticket_audit_events
+            (id, ticket_id, run_id, event_key, event_type, details)
+        VALUES (%s, %s, %s, 'decision:accepted', 'review_decision', %s)
+        """,
+        (
+            uuid4(),
+            ticket_id,
+            run_id,
+            Json(
+                {
+                    "decision_id": str(decision_id),
+                    "reviewer_id": str(reviewer_id),
+                    "ticket_version": ticket_version,
+                    "action": action,
+                    "decided_at": decided_at.astimezone(timezone.utc).isoformat(),
+                    "draft_edited": draft_edited,
+                }
+            ),
+        ),
+    )
