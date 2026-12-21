@@ -45,6 +45,7 @@ class ReviewDecision(BaseModel):
     decision_id: UUID
     action: ReviewAction
     reviewed_content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    edited_draft: DraftReady | None = None
 
 
 class ReviewOutcome(BaseModel):
@@ -53,6 +54,14 @@ class ReviewOutcome(BaseModel):
     item: ReviewItem
     phase: ReviewPhase
     decision: ReviewDecision | None = None
+    reviewer_id: UUID | None = None
+    decided_at: AwareDatetime | None = None
+
+    @property
+    def approved_draft(self) -> DraftReady | None:
+        if self.phase != "approved_for_delivery" or self.decision is None:
+            return None
+        return self.decision.edited_draft or self.item.draft
 
 
 class ReviewWorkflowError(RuntimeError):
@@ -68,6 +77,24 @@ class ReviewState(TypedDict):
     phase: NotRequired[ReviewPhase]
     decision_json: NotRequired[str]
     reviewer_id: NotRequired[str]
+    decided_at: NotRequired[str | None]
+
+
+def _validate_decision(item: ReviewItem, decision: ReviewDecision) -> None:
+    if decision.reviewed_content_sha256 != item.content_sha256:
+        raise ReviewWorkflowError("content_mismatch")
+    if decision.action == "approve" and item.kind != "response":
+        raise ReviewWorkflowError("staff_handoff_required")
+
+    if decision.edited_draft is not None:
+        if decision.action != "approve" or item.draft is None:
+            raise ReviewWorkflowError("invalid_draft_edit")
+        original_sources = {source.source_id: source for source in item.draft.sources}
+        if any(
+            original_sources.get(source.source_id) != source
+            for source in decision.edited_draft.sources
+        ):
+            raise ReviewWorkflowError("invalid_draft_edit")
 
 
 def _human_review(state: ReviewState) -> dict:
@@ -82,10 +109,7 @@ def _human_review(state: ReviewState) -> dict:
         }
     )
     decision = ReviewDecision.model_validate_json(resume["decision_json"])
-    if decision.reviewed_content_sha256 != item.content_sha256:
-        raise ReviewWorkflowError("content_mismatch")
-    if decision.action == "approve" and item.kind != "response":
-        raise ReviewWorkflowError("staff_handoff_required")
+    _validate_decision(item, decision)
 
     return {
         "phase": {
@@ -93,8 +117,9 @@ def _human_review(state: ReviewState) -> dict:
             "reject": "rejected",
             "handoff": "handed_off",
         }[decision.action],
-        "decision_json": decision.model_dump_json(),
+        "decision_json": decision.model_dump_json(round_trip=True),
         "reviewer_id": resume["reviewer_id"],
+        "decided_at": resume.get("decided_at"),
     }
 
 
@@ -161,6 +186,8 @@ class ReviewWorkflow:
             decision=ReviewDecision.model_validate_json(
                 snapshot.values["decision_json"]
             ),
+            reviewer_id=snapshot.values.get("reviewer_id"),
+            decided_at=snapshot.values.get("decided_at"),
         )
 
     @staticmethod
@@ -220,29 +247,26 @@ class ReviewWorkflow:
         run_id: UUID,
         decision: ReviewDecision,
     ) -> ReviewOutcome:
-        decision = ReviewDecision.model_validate(decision.model_dump())
+        decision = ReviewDecision.model_validate(decision.model_dump(round_trip=True))
         with self._ticket(actor_id, ticket_id) as ticket:
             item, snapshot = self._read(run_id, ticket_id)
             self._validate_ticket(ticket, item)
             outcome = self._outcome(item, snapshot)
             if outcome.phase != "pending":
-                if outcome.decision == decision and snapshot.values.get(
-                    "reviewer_id"
-                ) == str(actor_id):
+                if outcome.decision == decision and outcome.reviewer_id == actor_id:
                     return outcome
                 raise ReviewWorkflowError("review_already_decided")
-            if self._clock() >= item.expires_at:
+            decided_at = self._clock()
+            if decided_at >= item.expires_at:
                 raise ReviewWorkflowError("review_expired")
-            if decision.reviewed_content_sha256 != item.content_sha256:
-                raise ReviewWorkflowError("content_mismatch")
-            if decision.action == "approve" and item.kind != "response":
-                raise ReviewWorkflowError("staff_handoff_required")
+            _validate_decision(item, decision)
 
             self._graph.invoke(
                 Command(
                     resume={
-                        "decision_json": decision.model_dump_json(),
+                        "decision_json": decision.model_dump_json(round_trip=True),
                         "reviewer_id": str(actor_id),
+                        "decided_at": decided_at.isoformat(),
                     }
                 ),
                 self._config(run_id),

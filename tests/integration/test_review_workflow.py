@@ -115,6 +115,9 @@ def test_response_pauses_and_resumes_from_persisted_checkpoint(review_db, draft)
 
     assert pending.phase == "pending"
     assert pending.decision is None
+    assert pending.reviewer_id is None
+    assert pending.decided_at is None
+    assert pending.approved_draft is None
     assert pending.item.draft == draft
     decision = decision_for(pending)
     identity = dict(actor_id=staff_id, ticket_id=ticket_id, run_id=pending.item.run_id)
@@ -152,6 +155,9 @@ def test_consequential_request_pauses_and_only_staff_handoff_proceeds(review_db,
         assert workflow.get(**identity) == pending
         result = workflow.resume(**identity, decision=decision_for(pending, "handoff"))
         assert result.phase == "handed_off"
+        assert result.reviewer_id == staff_id
+        assert result.decided_at is not None
+        assert result.approved_draft is None
     with session_factory() as session:
         assert session.get(Ticket, ticket_id).version == 1
 
@@ -248,3 +254,73 @@ def test_concurrent_review_decisions_commit_only_one_outcome(review_db, draft):
     assert winner.phase in {"approved_for_delivery", "rejected"}
     with open_workflow() as workflow:
         assert workflow.get(**identity) == winner
+
+
+def test_edited_approval_and_server_metadata_survive_reconnect(review_db, draft):
+    open_workflow, _, staff_id, _, ticket_id, _ = review_db
+    edited = draft.model_copy(
+        update={
+            "paragraphs": (
+                DraftParagraph(
+                    text="On your project page, select New project.",
+                    source_ids=("S1",),
+                ),
+            ),
+        }
+    )
+    with open_workflow() as workflow:
+        pending = workflow.start(
+            actor_id=staff_id,
+            ticket_id=ticket_id,
+            ticket_version=1,
+            kind="response",
+            draft=draft,
+        )
+        identity = dict(
+            actor_id=staff_id, ticket_id=ticket_id, run_id=pending.item.run_id
+        )
+        decision = decision_for(pending).model_copy(update={"edited_draft": edited})
+        before = datetime.now(timezone.utc)
+        approved = workflow.resume(**identity, decision=decision)
+        after = datetime.now(timezone.utc)
+
+    assert approved.item.draft == draft
+    assert approved.decision == decision
+    assert approved.approved_draft == edited
+    assert approved.reviewer_id == staff_id
+    assert before <= approved.decided_at <= after
+
+    with open_workflow() as workflow:
+        restored = workflow.get(**identity)
+        assert restored == approved
+        assert restored.approved_draft == edited
+        assert workflow.resume(**identity, decision=decision) == approved
+        changed = decision.model_copy(update={"edited_draft": draft})
+        with pytest.raises(ReviewWorkflowError, match="review_already_decided"):
+            workflow.resume(**identity, decision=changed)
+
+
+def test_draft_edit_with_changed_source_leaves_review_pending(review_db, draft):
+    open_workflow, _, staff_id, _, ticket_id, _ = review_db
+    changed_source = draft.sources[0].model_copy(update={"quote": "Changed evidence."})
+    edited = draft.model_copy(update={"sources": (changed_source,)})
+    with open_workflow() as workflow:
+        pending = workflow.start(
+            actor_id=staff_id,
+            ticket_id=ticket_id,
+            ticket_version=1,
+            kind="response",
+            draft=draft,
+        )
+        identity = dict(
+            actor_id=staff_id, ticket_id=ticket_id, run_id=pending.item.run_id
+        )
+        decision = decision_for(pending).model_copy(update={"edited_draft": edited})
+        with pytest.raises(ReviewWorkflowError, match="invalid_draft_edit"):
+            workflow.resume(**identity, decision=decision)
+        assert workflow.get(**identity) == pending
+        rejected = workflow.resume(**identity, decision=decision_for(pending, "reject"))
+        assert rejected.phase == "rejected"
+        assert rejected.reviewer_id == staff_id
+        assert rejected.decided_at is not None
+        assert rejected.approved_draft is None
