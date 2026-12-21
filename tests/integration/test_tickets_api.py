@@ -86,10 +86,12 @@ def api(monkeypatch):
 
             open_ticket = Ticket(
                 customer_id=customers["alex"].id,
+                assigned_agent_id=users["staff"].id,
                 message="How do I invite a teammate?",
             )
             resolved_ticket = Ticket(
                 customer_id=customers["alex"].id,
+                assigned_agent_id=users["staff"].id,
                 message="The loading issue has been resolved.",
                 status=TicketStatus.RESOLVED,
                 resolved_at=datetime.now(timezone.utc),
@@ -473,3 +475,85 @@ def test_recovery_persists_audit_trail_for_the_ticket(api, monkeypatch):
     assert details["attempt:1:finished"]["outcome"] == "empty"
     assert details["finished"]["to_state"] == "tools_completed"
     assert message not in repr(details)
+
+
+def test_reviewer_lists_only_assigned_tickets_and_admin_sees_queue(api):
+    client = api["client"]
+    reviewer = client.get("/tickets", headers=headers("staff"))
+    admin = client.get("/tickets", headers=headers("admin"))
+    assert reviewer.status_code == admin.status_code == 200
+    assert {row["id"] for row in reviewer.json()} == {api["open"], api["resolved"]}
+    assert {row["id"] for row in admin.json()} == {
+        api["open"],
+        api["resolved"],
+        api["other"],
+    }
+    path = f"/tickets/{api['other']}"
+    assert client.get(path, headers=headers("staff")).status_code == 404
+    assert (
+        client.patch(
+            path,
+            headers=headers("staff"),
+            json={"version": 1, "priority": "high"},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            f"{path}/close",
+            headers=headers("staff"),
+            json={"version": 1},
+        ).status_code
+        == 404
+    )
+    assert client.get(path, headers=headers("admin")).status_code == 200
+
+
+def test_only_admin_can_grant_and_remove_review_access(api):
+    client = api["client"]
+    path = f"/tickets/{api['other']}"
+    staff_id = str(api["users"]["staff"].id)
+    payload = {"version": 1, "assigned_agent_id": staff_id}
+    for user in ("staff", "sam"):
+        assert (
+            client.put(
+                f"{path}/assignment", headers=headers(user), json=payload
+            ).status_code
+            == 403
+        )
+
+    assert (
+        client.put(
+            f"{path}/assignment",
+            headers=headers("admin"),
+            json={**payload, "assigned_agent_id": str(api["users"]["sam"].id)},
+        ).status_code
+        == 422
+    )
+    response = client.put(f"{path}/assignment", headers=headers("admin"), json=payload)
+    assert response.status_code == 200
+    assert response.json() == {
+        "id": api["other"],
+        "assigned_agent_id": staff_id,
+        "version": 2,
+    }
+    assert client.get(path, headers=headers("staff")).status_code == 200
+    assert client.get(path, headers=headers("sam")).status_code == 200
+
+    assert (
+        client.put(
+            f"{path}/assignment",
+            headers=headers("admin"),
+            json={"version": 1, "assigned_agent_id": None},
+        ).status_code
+        == 409
+    )
+    assert (
+        client.put(
+            f"{path}/assignment",
+            headers=headers("admin"),
+            json={"version": 2, "assigned_agent_id": None},
+        ).status_code
+        == 200
+    )
+    assert client.get(path, headers=headers("staff")).status_code == 404

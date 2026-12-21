@@ -137,3 +137,14 @@ class TicketUpdate(RequestSchema):
 
 class TicketClose(RequestSchema):
     version: int = Field(ge=1, strict=True)
+
+
+class TicketAssignment(RequestSchema):
+    version: int = Field(ge=1, strict=True)
+    assigned_agent_id: UUID | None
+
+
+class TicketAssignmentRead(ResponseSchema):
+    id: UUID
+    assigned_agent_id: UUID | None
+    version: int

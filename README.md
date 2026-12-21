@@ -156,23 +156,24 @@ endpoints reject requests outside the development environment.
 | GET | `/tickets` | List accessible tickets with filters and pagination |
 | GET | `/tickets/{ticket_id}` | Retrieve an accessible ticket |
 | PATCH | `/tickets/{ticket_id}` | Update permitted fields using the current version |
-| POST | `/tickets/{ticket_id}/close` | Allow staff to close a resolved ticket |
+| POST | `/tickets/{ticket_id}/close` | Allow authorized staff to close a resolved ticket |
+| PUT | `/tickets/{ticket_id}/assignment` | Assign or unassign a reviewer as an administrator |
 
 List filters: `status`, `category`, and `priority`.
 Pagination: `limit` (1–100, default 20) and `offset` (default 0).
 
-Customers can access only their own tickets and edit their message while
-the ticket is open. Staff can change priority on tickets that are not
-resolved or closed, but cannot rewrite customer messages.
+| Role | Ticket scope | Permissions |
+|---|---|---|
+| `customer` | Own tickets | Create tickets and edit the message on open tickets |
+| `support_agent` (reviewer) | Assigned tickets | Review drafts, update priority on editable tickets, and close resolved tickets |
+| `administrator` | All tickets | Staff operations and reviewer assignment |
 
-Update and close requests require the current `version` from a GET
-response. A stale version returns `409 Conflict`.
-
-Only support agents and administrators can close tickets, and only from
-the `resolved` state. Resolution through human review is a later milestone.
-
-Responses currently use the public ticket schema. Staff-specific response
-fields are not yet exposed.
+Assignment takes the current ticket `version` and `assigned_agent_id`.
+Choose an active support agent or use `null` to unassign. New tickets
+enter the administrator's queue until assigned. Use the current
+`version` for update, assignment, and close requests. Stale versions
+return `409 Conflict`. Assignment returns the ticket ID, assignee ID, and
+version. Other ticket responses use the public ticket schema.
 
 ### API tests
 
@@ -707,7 +708,8 @@ from an LLM or an untrusted request body. UUID validation is not authentication.
 ### Access rules
 
 - Active customers can read subscription facts through their own tickets.
-- Active support agents and administrators can access customer tickets.
+- Reviewers can look up customers through tickets assigned to them.
+- Administrators can use any eligible ticket. Lookups remain tied to its owner.
 - The ticket owner must be an active customer.
 - Requester and owner identities must use the `synthetic:` subject prefix.
 - The tool runs only when `APP_ENV=development`.
@@ -766,8 +768,8 @@ taken directly from an untrusted request body.
 ### Scope and access
 
 - Active customers can access history through their own tickets.
-- Active support agents and administrators can access customer tickets.
-- Staff results remain scoped to the current ticket's customer.
+- Reviewers need an assigned anchor ticket and see only their assigned history tickets.
+- Administrators can use any eligible anchor ticket. History remains scoped to its owner.
 - Requester and owner must be active synthetic identities.
 - The owner must have the customer role.
 - Only the development environment is supported.

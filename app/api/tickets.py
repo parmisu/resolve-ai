@@ -8,9 +8,17 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from app.api.dependencies import CurrentUser, DatabaseSession
 from app.audit import record_ticket_transition
-from app.models import Customer, Ticket
+from app.models import Customer, Ticket, User
 from app.models.enums import TicketCategory, TicketPriority, TicketStatus, UserRole
-from app.schemas import TicketClose, TicketCreate, TicketRead, TicketUpdate
+from app.schemas import (
+    TicketAssignment,
+    TicketAssignmentRead,
+    TicketClose,
+    TicketCreate,
+    TicketRead,
+    TicketUpdate,
+)
+from app.ticket_access import REVIEW_ROLES, ticket_scope
 
 router = APIRouter(
     prefix="/tickets",
@@ -31,6 +39,21 @@ def get_customer_id(db: DatabaseSession, user_id: UUID) -> UUID:
             detail="A customer profile is required.",
         )
     return customer_id
+
+
+def scoped_tickets(user: User):
+    return (
+        select(Ticket)
+        .join(Customer, Ticket.customer_id == Customer.id)
+        .where(
+            ticket_scope(
+                actor_id=user.id,
+                role=user.role,
+                customer_user_id=Customer.user_id,
+                assigned_agent_id=Ticket.assigned_agent_id,
+            )
+        )
+    )
 
 
 @router.post(
@@ -83,15 +106,7 @@ def list_tickets(
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[Ticket]:
-    statement = select(Ticket)
-
-    if user.role == UserRole.CUSTOMER:
-        statement = statement.where(Ticket.customer_id == get_customer_id(db, user.id))
-    elif user.role not in (UserRole.SUPPORT_AGENT, UserRole.ADMINISTRATOR):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied.",
-        )
+    statement = scoped_tickets(user)
 
     if ticket_status is not None:
         statement = statement.where(Ticket.status == ticket_status)
@@ -118,17 +133,7 @@ def get_ticket(
     db: DatabaseSession,
     user: CurrentUser,
 ) -> Ticket:
-    statement = select(Ticket).where(Ticket.id == ticket_id)
-
-    if user.role == UserRole.CUSTOMER:
-        statement = statement.where(Ticket.customer_id == get_customer_id(db, user.id))
-    elif user.role not in (UserRole.SUPPORT_AGENT, UserRole.ADMINISTRATOR):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied.",
-        )
-
-    ticket = db.scalar(statement)
+    ticket = db.scalar(scoped_tickets(user).where(Ticket.id == ticket_id))
 
     if ticket is None:
         raise HTTPException(
@@ -221,7 +226,7 @@ def close_ticket(
     db: DatabaseSession,
     user: CurrentUser,
 ) -> Ticket:
-    if user.role not in (UserRole.SUPPORT_AGENT, UserRole.ADMINISTRATOR):
+    if user.role not in REVIEW_ROLES:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only staff can close tickets.",
@@ -263,5 +268,57 @@ def close_ticket(
             detail="Ticket changed during closing. Fetch it again.",
         ) from None
 
+    db.refresh(ticket)
+    return ticket
+
+
+@router.put(
+    "/{ticket_id}/assignment",
+    response_model=TicketAssignmentRead,
+    summary="Assign a ticket to an active reviewer as an administrator",
+)
+def assign_ticket(
+    ticket_id: UUID,
+    payload: TicketAssignment,
+    db: DatabaseSession,
+    user: CurrentUser,
+) -> Ticket:
+    if user.role != UserRole.ADMINISTRATOR:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator access is required.",
+        )
+
+    if payload.assigned_agent_id is not None:
+        reviewer = db.scalar(
+            select(User)
+            .where(
+                User.id == payload.assigned_agent_id,
+                User.role == UserRole.SUPPORT_AGENT,
+                User.is_active.is_(True),
+            )
+            .with_for_update(read=True)
+        )
+        if reviewer is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Choose an active support agent.",
+            )
+
+    ticket = get_ticket(ticket_id=ticket_id, db=db, user=user)
+    if ticket.version != payload.version or ticket.status == TicketStatus.CLOSED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Ticket changed or is closed.",
+        )
+    ticket.assigned_agent_id = payload.assigned_agent_id
+    try:
+        db.commit()
+    except StaleDataError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Ticket changed during assignment. Fetch it again.",
+        ) from None
     db.refresh(ticket)
     return ticket

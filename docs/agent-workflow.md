@@ -257,8 +257,9 @@ returned item carries a run ID, expiry, and content hash. Staff can inspect it
 with `get()` from a fresh service instance and submit a `ReviewDecision` to
 `resume()` with the run ID and the reviewed hash.
 
-The service checks the current staff role and ticket version before accepting
-a decision. Its ticket lock serializes competing decisions. The proposal
+The service checks the current staff role, ticket assignment, and ticket version
+before accepting a decision. A support agent reviews assigned tickets.
+Administrators can review across the queue and manage ticket assignment. Its ticket lock serializes competing decisions. The proposal
 expires after 24 hours. A final checkpoint stores the decision, authenticated
 reviewer ID, and server decision timestamp. Replaying the same accepted
 decision returns that checkpoint with its original timestamp. Older
@@ -293,8 +294,8 @@ Do not swallow the framework interrupt in a broad exception handler.
 A resume request is authenticated and authorized before it reaches the
 graph. Recheck current staff permissions at finalization.
 
-Only support_agent or administrator may approve a draft, and the user
-must be active and authorized for the ticket.
+An active support agent may approve drafts for assigned tickets.
+An active administrator may approve drafts across the ticket queue.
 
 Approve only a draft review item. Clarification, unsupported, account
 lookup and escalation items are handed to staff in this initial version.
