@@ -944,3 +944,8 @@ PostgreSQL rejects UPDATE, DELETE, and TRUNCATE on the audit table.
 Database owners retain control of the table through privileged schema changes.
 Existing events are preserved when applying the append-only migration.
 Decision auditing starts with newly accepted decisions.
+
+## Frontend screen specification
+
+See the [reviewer screen specification](docs/reviewer-screens.md) for the
+ticket inbox, detail view, AI evidence, and review actions.
