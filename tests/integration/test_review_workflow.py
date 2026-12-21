@@ -9,13 +9,14 @@ from threading import Barrier
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, delete, text
+from sqlalchemy import create_engine, delete, select, text
 from sqlalchemy.orm import sessionmaker
 
-from app.agents import review_checkpoints
+from app.agents import review_checkpoints, review_journal
 from app.agents.review_workflow import ReviewDecision, ReviewWorkflowError
+from app.audit import AuditWriteError
 from app.config import get_settings
-from app.models import Customer, Ticket, User
+from app.models import Customer, Ticket, TicketAuditEvent, User
 from app.models.enums import UserRole
 from app.retrieval.draft_schemas import DraftParagraph, DraftReady, DraftSource
 from app.retrieval.schemas import Citation
@@ -65,6 +66,22 @@ def review_db(monkeypatch):
         )
     finally:
         with session_factory.begin() as session:
+            # Privileged cleanup for committed subprocess fixtures in resolve_ai_test.
+            session.execute(
+                text(
+                    "ALTER TABLE ticket_audit_events DISABLE TRIGGER ticket_audit_append_only"
+                )
+            )
+            session.execute(
+                delete(TicketAuditEvent).where(
+                    TicketAuditEvent.ticket_id.in_([ticket.id, other_ticket.id])
+                )
+            )
+            session.execute(
+                text(
+                    "ALTER TABLE ticket_audit_events ENABLE TRIGGER ticket_audit_append_only"
+                )
+            )
             session.execute(delete(Ticket).where(Ticket.customer_id == customer.id))
             session.execute(delete(Customer).where(Customer.id == customer.id))
             session.execute(delete(User).where(User.id.in_([staff.id, requester.id])))
@@ -265,7 +282,7 @@ def test_concurrent_review_decisions_commit_only_one_outcome(review_db, draft):
 
 
 def test_edited_approval_and_server_metadata_survive_reconnect(review_db, draft):
-    open_workflow, _, staff_id, _, ticket_id, _ = review_db
+    open_workflow, session_factory, staff_id, _, ticket_id, _ = review_db
     edited = draft.model_copy(
         update={
             "paragraphs": (
@@ -306,6 +323,21 @@ def test_edited_approval_and_server_metadata_survive_reconnect(review_db, draft)
         changed = decision.model_copy(update={"edited_draft": draft})
         with pytest.raises(ReviewWorkflowError, match="review_already_decided"):
             workflow.resume(**identity, decision=changed)
+
+    with session_factory() as session:
+        event = session.scalars(
+            select(TicketAuditEvent).where(TicketAuditEvent.ticket_id == ticket_id)
+        ).one()
+        assert event.run_id == pending.item.run_id
+        assert event.event_type == "review_decision"
+        assert event.details == {
+            "decision_id": str(decision.decision_id),
+            "reviewer_id": str(staff_id),
+            "ticket_version": 1,
+            "action": "approve",
+            "decided_at": approved.decided_at.isoformat(),
+            "draft_edited": True,
+        }
 
 
 def test_draft_edit_with_changed_source_leaves_review_pending(review_db, draft):
@@ -484,7 +516,7 @@ def test_start_recovers_after_process_exit_without_creating_another_run(
 def test_accepted_decision_recovers_after_process_exit_without_reprocessing(
     review_db, draft, stage
 ):
-    open_workflow, _, staff_id, _, ticket_id, _ = review_db
+    open_workflow, session_factory, staff_id, _, ticket_id, _ = review_db
     with open_workflow() as workflow:
         pending = workflow.start(
             actor_id=staff_id,
@@ -523,3 +555,49 @@ def test_accepted_decision_recovers_after_process_exit_without_reprocessing(
             )
             == history
         )
+
+    with session_factory() as session:
+        event = session.scalars(
+            select(TicketAuditEvent).where(
+                TicketAuditEvent.run_id == pending.item.run_id
+            )
+        ).one()
+        assert event.details["decision_id"] == str(decision.decision_id)
+        assert event.details["decided_at"] == restored.decided_at.isoformat()
+
+
+def test_audit_failure_rolls_back_decision_receipt(review_db, draft, monkeypatch):
+    open_workflow, session_factory, staff_id, _, ticket_id, _ = review_db
+
+    with open_workflow() as workflow:
+        pending = workflow.start(
+            actor_id=staff_id,
+            ticket_id=ticket_id,
+            ticket_version=1,
+            kind="response",
+            draft=draft,
+        )
+        identity = dict(
+            actor_id=staff_id, ticket_id=ticket_id, run_id=pending.item.run_id
+        )
+        decision = decision_for(pending, "reject")
+
+        def fail_audit(*args, **kwargs):
+            raise AuditWriteError("test audit failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(review_journal, "record_review_decision", fail_audit)
+            with pytest.raises(AuditWriteError):
+                workflow.resume(**identity, decision=decision)
+        assert workflow.recover(**identity) == pending
+
+        outcome = workflow.resume(**identity, decision=decision)
+        assert outcome.phase == "rejected"
+
+    with session_factory() as session:
+        event = session.scalars(
+            select(TicketAuditEvent).where(
+                TicketAuditEvent.run_id == pending.item.run_id
+            )
+        ).one()
+        assert event.details["action"] == "reject"

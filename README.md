@@ -915,6 +915,7 @@ The execution budget is not a hard wall-clock response guarantee.
 
 Budgets apply per execution. Persistent workflow-wide accounting remains
 part of later orchestration integration.
+
 ## Ticket audit trail
 
 Run `python -m alembic upgrade head` before starting a deployment with audit
@@ -928,10 +929,18 @@ ticket ID and recording time.
   ID groups the events and is returned as `audit_run_id`. Attempt events
   identify the tool, attempt numbers, elapsed milliseconds, and any safe error
   codes. A start without an outcome indicates that completion was unrecorded.
-- Audit payloads are built from server metadata. Ticket text, tool inputs and
-  outputs, credentials, and exception messages are excluded.
+- The review service appends a human decision event in the same database
+  transaction as the decision receipt. The event includes the reviewer ID,
+  decision ID, action, ticket version, UTC decision time, and whether a draft
+  edit was supplied. Recovery and exact retries reuse the existing receipt
+  and event.
+- Audit payloads contain allowlisted metadata. Ticket messages, drafts, source
+  excerpts, tool arguments and results, credentials, and raw errors stay
+  outside the audit trail.
 
 A tool audit write failure raises `AuditWriteError`. The router persists the
 start event before invoking a tool. Each execution has its own run ID.
-These events capture the ticket API and recovery router states. Persistent
-workflow replay and checkpoint transitions require a workflow runtime.
+PostgreSQL rejects UPDATE, DELETE, and TRUNCATE on the audit table.
+Database owners retain control of the table through privileged schema changes.
+Existing events are preserved when applying the append-only migration.
+Decision auditing starts with newly accepted decisions.

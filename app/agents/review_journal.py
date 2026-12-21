@@ -2,9 +2,12 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from psycopg import Connection
+
+from app.audit import record_review_decision
 
 
 @dataclass(frozen=True)
@@ -63,13 +66,33 @@ class ReviewJournal:
         decision_json: str,
         reviewer_id: UUID,
         decided_at: datetime,
+        *,
+        ticket_id: UUID,
+        ticket_version: int,
+        decision_id: UUID,
+        action: Literal["approve", "reject", "handoff"],
+        draft_edited: bool,
     ) -> bool:
-        result = self._connection.execute(
-            """
-            UPDATE review_operations
-            SET decision_json = %s, reviewer_id = %s, decided_at = %s
-            WHERE run_id = %s AND decision_json IS NULL
-            """,
-            (decision_json, reviewer_id, decided_at, run_id),
-        )
-        return result.rowcount == 1
+        with self._connection.transaction():
+            result = self._connection.execute(
+                """
+                UPDATE review_operations
+                SET decision_json = %s, reviewer_id = %s, decided_at = %s
+                WHERE run_id = %s AND decision_json IS NULL
+                """,
+                (decision_json, reviewer_id, decided_at, run_id),
+            )
+            if result.rowcount != 1:
+                return False
+            record_review_decision(
+                self._connection,
+                ticket_id=ticket_id,
+                run_id=run_id,
+                ticket_version=ticket_version,
+                decision_id=decision_id,
+                reviewer_id=reviewer_id,
+                action=action,
+                decided_at=decided_at,
+                draft_edited=draft_edited,
+            )
+        return True

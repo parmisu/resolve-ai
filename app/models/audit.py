@@ -8,7 +8,7 @@ from app.database import Base
 
 
 class TicketAuditEvent(Base):
-    """Append-only record written by the ticket API and tool router."""
+    """Append-only record of ticket, tool, and human review events."""
 
     __tablename__ = "ticket_audit_events"
     __table_args__ = (

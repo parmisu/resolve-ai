@@ -285,7 +285,9 @@ ID. The service uses the persisted start record to initialize a missing
 checkpoint, runs scheduled graph work, or returns an existing outcome. A
 pause awaiting human input stays pending until a decision is accepted.
 
-An accepted decision is written to the journal before resuming LangGraph.
+The decision receipt and append-only audit event commit in the same transaction
+before resuming LangGraph. The audit event tracks the action and reviewer
+metadata. Draft and evidence content stay in the protected review state.
 If processing stops before completion, recovery uses the stored decision,
 reviewer ID, and timestamp. A conflicting decision is rejected, and an exact
 replay returns the existing result. The original reviewer must still have
