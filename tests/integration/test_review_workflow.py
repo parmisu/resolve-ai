@@ -366,7 +366,10 @@ def test_draft_edit_with_changed_source_leaves_review_pending(review_db, draft):
         assert rejected.approved_draft is None
 
 
-def test_reviewer_loses_pending_review_after_unassignment(review_db, draft):
+@pytest.mark.parametrize("revocation", ["unassigned", "deactivated"])
+def test_reviewer_loses_pending_review_after_access_revocation(
+    review_db, draft, revocation
+):
     open_workflow, session_factory, staff_id, _, ticket_id, _ = review_db
     with open_workflow() as workflow:
         pending = workflow.start(
@@ -380,11 +383,25 @@ def test_reviewer_loses_pending_review_after_unassignment(review_db, draft):
             actor_id=staff_id, ticket_id=ticket_id, run_id=pending.item.run_id
         )
         with session_factory.begin() as session:
-            session.get(Ticket, ticket_id).assigned_agent_id = None
+            if revocation == "unassigned":
+                session.get(Ticket, ticket_id).assigned_agent_id = None
+            else:
+                session.get(User, staff_id).is_active = False
         with pytest.raises(ReviewWorkflowError, match="access_denied"):
             workflow.get(**identity)
         with pytest.raises(ReviewWorkflowError, match="access_denied"):
             workflow.resume(**identity, decision=decision_for(pending))
+        assert workflow._journal.get(pending.item.run_id).decision_json is None
+
+    with session_factory() as session:
+        assert (
+            session.scalar(
+                select(TicketAuditEvent).where(
+                    TicketAuditEvent.run_id == pending.item.run_id
+                )
+            )
+            is None
+        )
 
 
 def crash_review_process(stage, *, staff_id, ticket_id, **payload):
@@ -601,3 +618,57 @@ def test_audit_failure_rolls_back_decision_receipt(review_db, draft, monkeypatch
             )
         ).one()
         assert event.details["action"] == "reject"
+
+
+@pytest.mark.parametrize(
+    "same_decision", [True, False], ids=["retry", "second-approval"]
+)
+def test_concurrent_approvals_persist_one_decision_and_audit_event(
+    review_db, draft, same_decision
+):
+    open_workflow, session_factory, staff_id, _, ticket_id, _ = review_db
+    with open_workflow() as workflow:
+        pending = workflow.start(
+            actor_id=staff_id,
+            ticket_id=ticket_id,
+            ticket_version=1,
+            kind="response",
+            draft=draft,
+        )
+
+    identity = dict(actor_id=staff_id, ticket_id=ticket_id, run_id=pending.item.run_id)
+    first = decision_for(pending)
+    second = first if same_decision else decision_for(pending)
+    ready = Barrier(2)
+
+    def submit(decision):
+        with open_workflow() as workflow:
+            ready.wait(timeout=5)
+            try:
+                return workflow.resume(**identity, decision=decision)
+            except ReviewWorkflowError as error:
+                return error.code
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(submit, [first, second]))
+
+    with open_workflow() as workflow:
+        approved = workflow.get(**identity)
+    assert approved.phase == "approved_for_delivery"
+    assert approved.approved_draft == draft
+    assert approved.decision in (first, second)
+    if same_decision:
+        assert outcomes == [approved, approved]
+    else:
+        assert outcomes.count(approved) == 1
+        assert outcomes.count("review_already_decided") == 1
+
+    with session_factory() as session:
+        event = session.scalars(
+            select(TicketAuditEvent).where(
+                TicketAuditEvent.run_id == pending.item.run_id
+            )
+        ).one()
+    assert event.details["action"] == "approve"
+    assert event.details["decision_id"] == str(approved.decision.decision_id)
+    assert event.details["decided_at"] == approved.decided_at.isoformat()
