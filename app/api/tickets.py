@@ -3,20 +3,28 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
+from psycopg import Error as PsycopgError
 from sqlalchemy import String, cast, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm.exc import StaleDataError
 
+from app.agents.review_checkpoints import open_review_workflow
+from app.agents.review_workflow import ReviewWorkflowError, review_run_id
 from app.api.dependencies import CurrentUser, DatabaseSession
 from app.audit import record_ticket_transition
-from app.models import Customer, Ticket, User
+from app.models import Customer, Ticket, TicketAuditEvent, User
 from app.models.enums import TicketCategory, TicketPriority, TicketStatus, UserRole
 from app.schemas import (
+    InboxTicketRead,
     TicketAssignment,
     TicketAssignmentRead,
     TicketClose,
     TicketCreate,
+    TicketDetailRead,
     TicketInboxPage,
     TicketRead,
+    TicketTimelineDecision,
+    TicketTimelineTransition,
     TicketUpdate,
 )
 from app.ticket_access import REVIEW_ROLES, ticket_scope
@@ -162,6 +170,96 @@ def list_inbox(
     tickets = list(db.scalars(statement.offset(offset).limit(limit + 1)))
     response.headers["Cache-Control"] = "no-store"
     return {"items": tickets[:limit], "has_more": len(tickets) > limit}
+
+
+def current_review_status(ticket: Ticket, user: User):
+    if ticket.status in (TicketStatus.RESOLVED, TicketStatus.CLOSED):
+        return "not_applicable"
+    try:
+        with open_review_workflow() as workflow:
+            outcome = workflow.get(
+                actor_id=user.id,
+                ticket_id=ticket.id,
+                run_id=review_run_id(ticket.id, ticket.version),
+            )
+    except ReviewWorkflowError as exc:
+        if exc.code == "access_denied":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found."
+            ) from None
+        if exc.code == "review_not_found":
+            return "not_started"
+        return "unavailable"
+    except (PsycopgError, SQLAlchemyError):
+        return "unavailable"
+    if outcome.phase == "pending" and outcome.item.expires_at <= datetime.now(
+        timezone.utc
+    ):
+        return "expired"
+    return outcome.phase
+
+
+@router.get(
+    "/staff/inbox/{ticket_id}",
+    response_model=TicketDetailRead,
+    summary="Get a staff ticket with workflow status and recent timeline",
+)
+def get_inbox_ticket(
+    ticket_id: UUID,
+    db: DatabaseSession,
+    user: CurrentUser,
+    response: Response,
+):
+    if user.role not in REVIEW_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only staff can view the ticket inbox.",
+        )
+    ticket = get_ticket(ticket_id=ticket_id, db=db, user=user)
+    review_status = current_review_status(ticket, user)
+
+    timeline_limit = 50
+    events = db.scalars(
+        select(TicketAuditEvent)
+        .where(
+            TicketAuditEvent.ticket_id == ticket.id,
+            TicketAuditEvent.event_type.in_(("ticket_transition", "review_decision")),
+        )
+        .order_by(TicketAuditEvent.recorded_at.desc(), TicketAuditEvent.id.desc())
+        .limit(timeline_limit + 1)
+    ).all()
+    timeline = []
+    for event in events[:timeline_limit]:
+        fields = {
+            "type": event.event_type,
+            "recorded_at": event.recorded_at,
+            "ticket_version": event.details["ticket_version"],
+        }
+        if event.event_type == "ticket_transition":
+            timeline.append(
+                TicketTimelineTransition.model_validate(
+                    {
+                        **fields,
+                        "from_status": event.details.get("from_state"),
+                        "to_status": event.details["to_state"],
+                    }
+                )
+            )
+        else:
+            timeline.append(
+                TicketTimelineDecision.model_validate(
+                    {**fields, "action": event.details["action"]}
+                )
+            )
+
+    response.headers["Cache-Control"] = "no-store"
+    return TicketDetailRead(
+        **InboxTicketRead.model_validate(ticket).model_dump(),
+        mandatory_escalation=ticket.mandatory_escalation,
+        review_status=review_status,
+        timeline=timeline,
+        older_events_available=len(events) > timeline_limit,
+    )
 
 
 @router.get(

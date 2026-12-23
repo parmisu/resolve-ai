@@ -14,6 +14,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.agents import review_checkpoints, review_journal
 from app.agents.review_workflow import ReviewDecision, ReviewWorkflowError
+from app.api import tickets
 from app.audit import AuditWriteError
 from app.config import get_settings
 from app.models import Customer, Ticket, TicketAuditEvent, User
@@ -127,8 +128,19 @@ def decision_for(pending, action="approve"):
     )
 
 
-def test_response_pauses_and_resumes_from_persisted_checkpoint(review_db, draft):
-    open_workflow, _, staff_id, _, ticket_id, _ = review_db
+def test_response_pauses_and_resumes_from_persisted_checkpoint(
+    review_db, draft, monkeypatch
+):
+    open_workflow, sessions, staff_id, _, ticket_id, _ = review_db
+    monkeypatch.setattr(tickets, "open_review_workflow", open_workflow)
+
+    def review_status():
+        with sessions() as session:
+            return tickets.current_review_status(
+                session.get(Ticket, ticket_id), session.get(User, staff_id)
+            )
+
+    assert review_status() == "not_started"
     with open_workflow() as workflow:
         pending = workflow.start(
             actor_id=staff_id,
@@ -139,6 +151,7 @@ def test_response_pauses_and_resumes_from_persisted_checkpoint(review_db, draft)
         )
 
     assert pending.phase == "pending"
+    assert review_status() == "pending"
     assert pending.decision is None
     assert pending.reviewer_id is None
     assert pending.decided_at is None
@@ -152,6 +165,7 @@ def test_response_pauses_and_resumes_from_persisted_checkpoint(review_db, draft)
         assert approved.phase == "approved_for_delivery"
         assert approved.item.draft == draft
 
+    assert review_status() == "approved_for_delivery"
     with open_workflow() as workflow:
         assert workflow.resume(**identity, decision=decision) == approved
         with pytest.raises(ReviewWorkflowError, match="review_already_decided"):

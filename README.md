@@ -158,7 +158,13 @@ The browser keeps the token in memory until you disconnect or reload the page.
 Search by message text or ticket ID prefix. Combine search with status, priority,
 and category filters, or open the **Awaiting review**, **Escalated**, and
 **Urgent** views. Results are ordered newest first. Select a ticket to read its
-message and metadata, then close the details to return to the same page.
+message, classification, current workflow status, and recent timeline. Close
+the details to return to the same page. To enable review status for local
+development, initialize the review checkpoint storage once:
+
+```bash
+python -m app.agents.review_checkpoints
+```
 
 ### Endpoints
 

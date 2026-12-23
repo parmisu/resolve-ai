@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
@@ -17,7 +17,7 @@ from app.agents.classification_schemas import (
 )
 from app.agents.tool_recovery import ResilientPolicyToolRouter
 from app.agents.tool_routing import ToolRoutingContext
-from app.api import dependencies
+from app.api import dependencies, tickets
 from app.config import get_settings
 from app.database import get_db
 from app.main import app
@@ -287,6 +287,103 @@ def test_inbox_validates_parameters(api, params):
         "/tickets/staff/inbox", headers=headers("staff"), params=params
     )
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "name,target,expected",
+    [(None, "open", 401), ("alex", "open", 403), ("staff", "other", 404)],
+)
+def test_inbox_detail_requires_ticket_scoped_staff(api, name, target, expected):
+    response = api["client"].get(
+        f"/tickets/staff/inbox/{api[target]}", headers=headers(name) if name else {}
+    )
+    assert response.status_code == expected
+
+
+def test_inbox_detail_projects_current_fields_and_safe_timeline(api, monkeypatch):
+    ticket = api["session"].get(Ticket, UUID(api["open"]))
+    ticket.message = "Updated customer message"
+    ticket.category = TicketCategory.SECURITY
+    ticket.priority = TicketPriority.URGENT
+    ticket.mandatory_escalation = True
+    ticket.escalation_reason = "Internal escalation note"
+    at = datetime.now(timezone.utc)
+    api["session"].add_all(
+        [
+            TicketAuditEvent(
+                ticket_id=ticket.id,
+                event_key="status:1",
+                event_type="ticket_transition",
+                recorded_at=at,
+                details={
+                    "from_state": None,
+                    "to_state": "open",
+                    "ticket_version": 1,
+                    "actor_id": str(api["users"]["alex"].id),
+                },
+            ),
+            TicketAuditEvent(
+                ticket_id=ticket.id,
+                event_key="decision:accepted",
+                event_type="review_decision",
+                recorded_at=at + timedelta(seconds=1),
+                details={
+                    "action": "handoff",
+                    "ticket_version": 1,
+                    "reviewer_id": str(api["users"]["staff"].id),
+                },
+            ),
+            TicketAuditEvent(
+                ticket_id=ticket.id,
+                event_key="attempt:1:finished",
+                event_type="tool_attempt_finished",
+                recorded_at=at + timedelta(seconds=2),
+                details={"tool": "retrieval"},
+            ),
+            TicketAuditEvent(
+                ticket_id=UUID(api["other"]),
+                event_key="status:1",
+                event_type="ticket_transition",
+                recorded_at=at,
+                details={"from_state": None, "to_state": "open", "ticket_version": 1},
+            ),
+        ]
+    )
+    api["session"].commit()
+
+    # A historical decision must not be used as the current version's review status.
+    monkeypatch.setattr(
+        tickets, "current_review_status", lambda ticket, user: "not_started"
+    )
+    response = api["client"].get(
+        f"/tickets/staff/inbox/{ticket.id}", headers=headers("staff")
+    )
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert body["message"] == "Updated customer message"
+    assert body["category"] == "security"
+    assert body["priority"] == "urgent"
+    assert body["mandatory_escalation"] is True
+    assert body["status"] == "open"
+    assert body["version"] == 2
+    assert body["review_status"] == "not_started"
+    assert "escalation_reason" not in body
+    assert "customer_id" not in body
+    assert body["older_events_available"] is False
+    assert [event["type"] for event in body["timeline"]] == [
+        "review_decision",
+        "ticket_transition",
+    ]
+    assert set(body["timeline"][0]) == {
+        "type",
+        "recorded_at",
+        "ticket_version",
+        "action",
+    }
+    assert body["timeline"][0]["action"] == "handoff"
+    assert body["timeline"][1]["to_status"] == "open"
+    assert "actor_id" not in body["timeline"][1]
 
 
 def test_detail_and_cross_customer_access(api):

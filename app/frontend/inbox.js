@@ -33,6 +33,8 @@ let token = "";
 let applied = {};
 let offset = 0;
 let pending;
+let detailRequest;
+let selectedTicketId;
 
 const filterLabels = {
   status: "All statuses",
@@ -60,9 +62,9 @@ function showConnect(message) {
   pending?.abort();
   token = "";
   clearResults();
+  detailRequest?.abort();
   detail.close();
-  byId("detail-meta").replaceChildren();
-  byId("detail-message").textContent = "";
+  clearDetail();
   byId("inbox").hidden = true;
   byId("disconnect").hidden = true;
   byId("connect").hidden = false;
@@ -89,19 +91,25 @@ function setView(view) {
   apply(view);
 }
 
-function openTicket(ticket) {
-  const metadata = [
-    ["Ticket ID", ticket.id],
-    ["Status", label(ticket.status)],
-    ["Priority", label(ticket.priority, "Not set")],
-    ["Category", label(ticket.category, "Uncategorized")],
-    ["Assigned agent", ticket.assigned_agent_id ?? "Unassigned"],
-    ["Created", dateFormat.format(new Date(ticket.created_at))],
-    ["Updated", dateFormat.format(new Date(ticket.updated_at))],
-    ["Version", ticket.version],
-  ];
+const reviewLabels = {
+  not_started: "No review for this version",
+  not_applicable: "Not applicable",
+  pending: "Waiting for reviewer",
+  expired: "Review expired",
+  approved_for_delivery: "Approved for delivery",
+  rejected: "Rejected",
+  handed_off: "Handed off",
+  unavailable: "Review status unavailable",
+};
+const decisionLabels = {
+  approve: "Review approved for delivery",
+  reject: "Review rejected",
+  handoff: "Review handed off",
+};
 
-  byId("detail-meta").replaceChildren();
+function renderMetadata(id, metadata) {
+  const list = byId(id);
+  list.replaceChildren();
   for (const [key, value] of metadata) {
     const group = document.createElement("div");
     const term = document.createElement("dt");
@@ -109,11 +117,112 @@ function openTicket(ticket) {
     term.textContent = key;
     description.textContent = value;
     group.append(term, description);
-    byId("detail-meta").append(group);
+    list.append(group);
   }
-  byId("detail-message").textContent = ticket.message;
-  detail.showModal();
 }
+
+function clearDetail() {
+  byId("detail-content").hidden = true;
+  for (const id of ["detail-workflow", "detail-classification", "detail-timeline"]) {
+    byId(id).replaceChildren();
+  }
+  byId("detail-message").textContent = "";
+  byId("detail-timeline-note").textContent = "";
+  byId("detail-retry").hidden = true;
+}
+
+function renderDetail(ticket) {
+  renderMetadata("detail-workflow", [
+    ["Ticket status", label(ticket.status)],
+    ["Human review", reviewLabels[ticket.review_status]],
+    ["Assigned agent", ticket.assigned_agent_id ?? "Unassigned"],
+    ["Version", ticket.version],
+    ["Created", dateFormat.format(new Date(ticket.created_at))],
+    ["Updated", dateFormat.format(new Date(ticket.updated_at))],
+  ]);
+  renderMetadata("detail-classification", [
+    ["Category", label(ticket.category, "Uncategorized")],
+    ["Priority", label(ticket.priority, "Not set")],
+    ["Mandatory escalation", ticket.mandatory_escalation ? "Required" : "Not flagged"],
+  ]);
+  byId("detail-message").textContent = ticket.message;
+
+  const timeline = byId("detail-timeline");
+  for (const event of ticket.timeline) {
+    const item = document.createElement("li");
+    const summary = document.createElement("span");
+    const time = document.createElement("time");
+    if (event.type === "review_decision") {
+      summary.textContent = decisionLabels[event.action] + " · v" + event.ticket_version;
+    } else {
+      summary.textContent = event.from_status
+        ? label(event.from_status) + " → " + label(event.to_status)
+        : "Ticket created · " + label(event.to_status);
+    }
+    time.dateTime = event.recorded_at;
+    time.textContent = dateFormat.format(new Date(event.recorded_at));
+    item.append(summary, time);
+    timeline.append(item);
+  }
+  if (!ticket.timeline.length) {
+    byId("detail-timeline-note").textContent = "No recorded timeline events.";
+  } else if (ticket.older_events_available) {
+    byId("detail-timeline-note").textContent = "Showing the 50 most recent events.";
+  }
+  byId("detail-content").hidden = false;
+}
+
+async function loadDetail() {
+  detailRequest?.abort();
+  const request = new AbortController();
+  detailRequest = request;
+  clearDetail();
+  const notice = byId("detail-notice");
+  notice.textContent = "Loading ticket details…";
+  try {
+    const response = await fetch("/tickets/staff/inbox/" + encodeURIComponent(selectedTicketId), {
+      headers: { Authorization: "Bearer " + token },
+      signal: request.signal,
+      cache: "no-store",
+    });
+    if (request.signal.aborted) return;
+    if (response.status === 401 || response.status === 403) {
+      showConnect("Staff access is required. Reconnect to view the inbox.");
+      return;
+    }
+    if (response.status === 404) {
+      notice.textContent = "This ticket is no longer available in your inbox.";
+      loadPage();
+      return;
+    }
+    if (!response.ok) throw new Error("Ticket request failed");
+    const ticket = await response.json();
+    if (request.signal.aborted) return;
+    renderDetail(ticket);
+    notice.textContent = "";
+  } catch {
+    if (request.signal.aborted) return;
+    clearDetail();
+    notice.textContent = "Could not load ticket details.";
+    byId("detail-retry").hidden = false;
+  } finally {
+    if (detailRequest === request) detailRequest = undefined;
+  }
+}
+
+function openTicket(ticketId) {
+  selectedTicketId = ticketId;
+  detail.showModal();
+  loadDetail();
+}
+
+byId("detail-retry").addEventListener("click", loadDetail);
+detail.addEventListener("close", () => {
+  if (detail.open) return;
+  detailRequest?.abort();
+  selectedTicketId = undefined;
+  clearDetail();
+});
 
 function addCell(row, heading, value, badge) {
   const cell = row.insertCell();
@@ -148,7 +257,7 @@ function renderRows(items, hasMore) {
     preview.className = "message-preview";
     preview.textContent = ticket.message;
     button.append(shortId, preview);
-    button.addEventListener("click", () => openTicket(ticket));
+    button.addEventListener("click", () => openTicket(ticket.id));
     cell.append(button);
     addCell(row, "Status", label(ticket.status), ticket.status);
     addCell(row, "Priority", label(ticket.priority, "Not set"), ticket.priority);
