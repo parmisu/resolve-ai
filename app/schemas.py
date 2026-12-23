@@ -1,4 +1,4 @@
-from typing import Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import (
@@ -125,6 +125,42 @@ class StaffTicketRead(TicketRead):
     mandatory_escalation: bool
     escalation_reason: str | None
     version: int
+
+
+class TicketTimelineTransition(ResponseSchema):
+    type: Literal["ticket_transition"]
+    recorded_at: AwareDatetime
+    from_status: TicketStatus | None
+    to_status: TicketStatus
+    ticket_version: int
+
+
+class TicketTimelineDecision(ResponseSchema):
+    type: Literal["review_decision"]
+    recorded_at: AwareDatetime
+    action: Literal["approve", "reject", "handoff"]
+    ticket_version: int
+
+
+TicketTimelineEvent = Annotated[
+    TicketTimelineTransition | TicketTimelineDecision, Field(discriminator="type")
+]
+
+
+class TicketDetailRead(InboxTicketRead):
+    mandatory_escalation: bool
+    review_status: Literal[
+        "not_started",
+        "not_applicable",
+        "pending",
+        "expired",
+        "approved_for_delivery",
+        "rejected",
+        "handed_off",
+        "unavailable",
+    ]
+    timeline: list[TicketTimelineEvent]
+    older_events_available: bool
 
 
 class TicketUpdate(RequestSchema):

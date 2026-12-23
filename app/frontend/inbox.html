@@ -80,9 +80,27 @@
       <h2 id="detail-title">Ticket details</h2>
       <form method="dialog"><button autofocus>Close</button></form>
     </header>
-    <dl id="detail-meta"></dl>
-    <h3>Customer message</h3>
-    <p id="detail-message"></p>
+    <p id="detail-notice" role="status"></p>
+    <button id="detail-retry" type="button" hidden>Retry</button>
+    <div id="detail-content" hidden>
+      <section class="detail-section" aria-labelledby="workflow-title">
+        <h3 id="workflow-title">Current workflow</h3>
+        <dl id="detail-workflow"></dl>
+      </section>
+      <section class="detail-section" aria-labelledby="message-title">
+        <h3 id="message-title">Customer message</h3>
+        <p id="detail-message"></p>
+      </section>
+      <section class="detail-section" aria-labelledby="classification-title">
+        <h3 id="classification-title">Classification</h3>
+        <dl id="detail-classification"></dl>
+      </section>
+      <section class="detail-section" aria-labelledby="timeline-title">
+        <h3 id="timeline-title">Timeline</h3>
+        <p id="detail-timeline-note" class="muted"></p>
+        <ol id="detail-timeline" class="timeline"></ol>
+      </section>
+    </div>
   </dialog>
 </body>
 </html>

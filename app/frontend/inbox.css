@@ -101,6 +101,13 @@ dialog h2, dialog h3 { margin: 0; }
 dl { display: grid; grid-template-columns: 1fr 1fr; gap: .9rem; }
 dt { color: var(--muted); font-size: .85rem; }
 dd { margin: .15rem 0 0; overflow-wrap: anywhere; }
+#detail-notice:empty, #detail-timeline-note:empty, .timeline:empty { display: none; }
+.detail-section { border-top: 1px solid var(--line); padding-top: 1rem; margin-top: 1rem; }
+.muted, .timeline time { color: var(--muted); font-size: .9rem; }
+.timeline { list-style: none; padding-left: 1rem; border-left: 2px solid var(--line); }
+.timeline li { padding: .45rem 0 .85rem; }
+.timeline li:last-child { padding-bottom: .45rem; }
+.timeline time { display: block; margin-top: .15rem; }
 #detail-message { white-space: pre-wrap; overflow-wrap: anywhere; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 

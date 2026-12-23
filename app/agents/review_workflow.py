@@ -26,6 +26,12 @@ ReviewAction = Literal["approve", "reject", "handoff"]
 ReviewPhase = Literal["pending", "approved_for_delivery", "rejected", "handed_off"]
 
 
+def review_run_id(ticket_id: UUID, ticket_version: int) -> UUID:
+    return uuid5(
+        NAMESPACE_URL, f"resolve-ai/ticket-review/{ticket_id}/{ticket_version}"
+    )
+
+
 class ReviewItem(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -279,10 +285,7 @@ class ReviewWorkflow:
             raise ReviewWorkflowError("invalid_proposal")
         item = ReviewItem.model_validate(
             {
-                "run_id": uuid5(
-                    NAMESPACE_URL,
-                    f"resolve-ai/ticket-review/{ticket_id}/{ticket_version}",
-                ),
+                "run_id": review_run_id(ticket_id, ticket_version),
                 "ticket_id": ticket_id,
                 "ticket_version": ticket_version,
                 "kind": kind,
