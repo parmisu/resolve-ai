@@ -106,6 +106,17 @@ class TicketRead(ResponseSchema):
     version: int
 
 
+class InboxTicketRead(TicketRead):
+    assigned_agent_id: UUID | None
+    category: TicketCategory | None
+    priority: TicketPriority | None
+
+
+class TicketInboxPage(ResponseSchema):
+    items: list[InboxTicketRead]
+    has_more: bool
+
+
 class StaffTicketRead(TicketRead):
     customer_id: UUID
     assigned_agent_id: UUID | None

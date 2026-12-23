@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ticket inbox · ResolveAI</title>
+  <link rel="stylesheet" href="/inbox-assets/inbox.css">
+  <script src="/inbox-assets/inbox.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="frame bar">
+      <span class="brand">ResolveAI</span>
+      <button type="button" id="disconnect" class="quiet" hidden>Disconnect</button>
+    </div>
+  </header>
+
+  <main class="frame">
+    <h1>Ticket inbox</h1>
+    <form id="connect" class="panel connect">
+      <label for="token">Staff development token</label>
+      <div class="connect-fields">
+        <input id="token" type="password" required autocomplete="off" spellcheck="false">
+        <button class="primary">Connect</button>
+      </div>
+    </form>
+
+    <section id="inbox" hidden aria-label="Ticket results">
+      <div class="views" role="group" aria-label="Quick views">
+        <button type="button" data-view="all" aria-pressed="true">All tickets</button>
+        <button type="button" data-view="review" aria-pressed="false">Awaiting review</button>
+        <button type="button" data-view="escalated" aria-pressed="false">Escalated</button>
+        <button type="button" data-view="urgent" aria-pressed="false">Urgent</button>
+      </div>
+
+      <form id="filters" class="panel filters" autocomplete="off">
+        <label class="search">Search
+          <input id="query" type="search" maxlength="200" placeholder="Ticket ID or message">
+        </label>
+        <label>Status <select id="status"></select></label>
+        <label>Priority <select id="priority"></select></label>
+        <label>Category <select id="category"></select></label>
+        <div class="filter-actions">
+          <button class="primary">Apply filters</button>
+          <button type="button" id="clear" class="quiet">Clear filters</button>
+        </div>
+      </form>
+
+      <div class="panel results" id="results" hidden>
+        <table>
+          <caption class="sr-only">Matching tickets, newest first</caption>
+          <thead>
+            <tr>
+              <th scope="col">Ticket</th>
+              <th scope="col">Status</th>
+              <th scope="col">Priority</th>
+              <th scope="col">Category</th>
+              <th scope="col">Assignment</th>
+              <th scope="col">Updated</th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <nav class="paging" id="paging" aria-label="Ticket pages" hidden>
+        <button id="previous" type="button">Previous</button>
+        <span id="page"></span>
+        <button id="next" type="button">Next</button>
+      </nav>
+    </section>
+
+    <div id="feedback" class="feedback">
+      <p id="notice" role="status" aria-live="polite"></p>
+      <button id="retry" type="button" hidden>Retry</button>
+    </div>
+  </main>
+
+  <dialog id="detail" aria-labelledby="detail-title">
+    <header class="bar">
+      <h2 id="detail-title">Ticket details</h2>
+      <form method="dialog"><button autofocus>Close</button></form>
+    </header>
+    <dl id="detail-meta"></dl>
+    <h3>Customer message</h3>
+    <p id="detail-message"></p>
+  </dialog>
+</body>
+</html>

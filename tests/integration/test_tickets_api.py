@@ -22,7 +22,7 @@ from app.config import get_settings
 from app.database import get_db
 from app.main import app
 from app.models import Customer, Ticket, TicketAuditEvent, User
-from app.models.enums import TicketStatus, UserRole
+from app.models.enums import TicketCategory, TicketPriority, TicketStatus, UserRole
 from app.retrieval.schemas import RetrievalEmpty
 
 
@@ -205,6 +205,87 @@ def test_filters_and_pagination(api):
 )
 def test_invalid_list_parameters(api, params):
     response = api["client"].get("/tickets", headers=headers(), params=params)
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("name,code", [(None, 401), ("alex", 403)])
+def test_inbox_requires_staff(api, name, code):
+    response = api["client"].get(
+        "/tickets/staff/inbox", headers=headers(name) if name else {}
+    )
+    assert response.status_code == code
+
+
+def test_inbox_search_matches_message_and_id_within_staff_scope(api):
+    def inbox(name, **params):
+        response = api["client"].get(
+            "/tickets/staff/inbox", headers=headers(name), params=params
+        )
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        return [item["id"] for item in response.json()["items"]]
+
+    assert inbox("staff", q="  INVITE A TEAMMATE ") == [api["open"]]
+    assert inbox("staff", q=api["resolved"][:8].upper()) == [api["resolved"]]
+    assert inbox("staff", q="Which plan") == []
+    assert inbox("staff", q=api["other"]) == []
+    assert inbox("admin", q="Which plan") == [api["other"]]
+    assert inbox("admin", q="%") == []
+
+    ticket = api["session"].get(Ticket, UUID(api["open"]))
+    ticket.message = "Progress stops at 80%."
+    api["session"].commit()
+    assert inbox("staff", q="80%") == [api["open"]]
+
+
+def test_inbox_combines_filters_before_pagination(api):
+    for ticket_id in (api["open"], api["other"]):
+        ticket = api["session"].get(Ticket, UUID(ticket_id))
+        ticket.category = TicketCategory.PRODUCT_GUIDANCE
+        ticket.priority = TicketPriority.URGENT
+        ticket.message = "Question about workspace settings"
+    api["session"].commit()
+
+    params = {
+        "q": "workspace",
+        "category": "product_guidance",
+        "priority": "urgent",
+        "status": "open",
+        "limit": 1,
+    }
+    pages = []
+    for offset in (0, 1, 2):
+        response = api["client"].get(
+            "/tickets/staff/inbox",
+            headers=headers("admin"),
+            params={**params, "offset": offset},
+        )
+        assert response.status_code == 200
+        pages.append(response.json())
+
+    assert pages[0]["has_more"] is True
+    assert pages[1]["has_more"] is False
+    assert pages[2] == {"items": [], "has_more": False}
+    items = [page["items"][0] for page in pages[:2]]
+    assert {item["id"] for item in items} == {api["open"], api["other"]}
+    assert [(item["created_at"], item["id"]) for item in items] == sorted(
+        [(item["created_at"], item["id"]) for item in items], reverse=True
+    )
+    for item in items:
+        assert item["priority"] == "urgent"
+        assert item["category"] == "product_guidance"
+        assert "escalation_reason" not in item
+        assert "customer_id" not in item
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{"q": "a" * 201}, {"priority": "unknown"}, {"limit": 0}, {"offset": -1}],
+)
+def test_inbox_validates_parameters(api, params):
+    response = api["client"].get(
+        "/tickets/staff/inbox", headers=headers("staff"), params=params
+    )
     assert response.status_code == 422
 
 
