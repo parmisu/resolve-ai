@@ -148,6 +148,18 @@ These tokens are for local development only. Never commit real tokens.
 Authentication for public deployment is not yet implemented; protected
 endpoints reject requests outside the development environment.
 
+### Staff ticket inbox
+
+With the API running, open [Ticket inbox](http://127.0.0.1:8000/inbox)
+and enter the development token for a support agent or administrator.
+Support agents see their assigned tickets. Administrators see the full queue.
+The browser keeps the token in memory until you disconnect or reload the page.
+
+Search by message text or ticket ID prefix. Combine search with status, priority,
+and category filters, or open the **Awaiting review**, **Escalated**, and
+**Urgent** views. Results are ordered newest first. Select a ticket to read its
+message and metadata, then close the details to return to the same page.
+
 ### Endpoints
 
 | Method | Path | Behavior |

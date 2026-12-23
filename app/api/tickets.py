@@ -2,8 +2,8 @@ from datetime import datetime, timezone
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, status
-from sqlalchemy import select
+from fastapi import APIRouter, HTTPException, Query, Response, status
+from sqlalchemy import String, cast, or_, select
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.api.dependencies import CurrentUser, DatabaseSession
@@ -15,6 +15,7 @@ from app.schemas import (
     TicketAssignmentRead,
     TicketClose,
     TicketCreate,
+    TicketInboxPage,
     TicketRead,
     TicketUpdate,
 )
@@ -106,21 +107,61 @@ def list_tickets(
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[Ticket]:
-    statement = scoped_tickets(user)
+    statement = filtered_tickets(user, ticket_status, category, priority)
+    return list(db.scalars(statement.offset(offset).limit(limit)))
 
+
+def filtered_tickets(
+    user: User,
+    ticket_status: TicketStatus | None,
+    category: TicketCategory | None,
+    priority: TicketPriority | None,
+):
+    statement = scoped_tickets(user)
     if ticket_status is not None:
         statement = statement.where(Ticket.status == ticket_status)
     if category is not None:
         statement = statement.where(Ticket.category == category)
     if priority is not None:
         statement = statement.where(Ticket.priority == priority)
+    return statement.order_by(Ticket.created_at.desc(), Ticket.id.desc())
 
-    statement = (
-        statement.order_by(Ticket.created_at.desc(), Ticket.id.desc())
-        .offset(offset)
-        .limit(limit)
-    )
-    return list(db.scalars(statement).all())
+
+@router.get(
+    "/staff/inbox",
+    response_model=TicketInboxPage,
+    summary="Search and filter the staff ticket inbox",
+)
+def list_inbox(
+    db: DatabaseSession,
+    user: CurrentUser,
+    response: Response,
+    ticket_status: Annotated[TicketStatus | None, Query(alias="status")] = None,
+    category: TicketCategory | None = None,
+    priority: TicketPriority | None = None,
+    q: Annotated[str, Query(max_length=200)] = "",
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    if user.role not in REVIEW_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only staff can view the ticket inbox.",
+        )
+
+    statement = filtered_tickets(user, ticket_status, category, priority)
+    term = q.strip()
+    if term:
+        statement = statement.where(
+            or_(
+                Ticket.message.icontains(term, autoescape=True),
+                cast(Ticket.id, String).startswith(term.lower(), autoescape=True),
+            )
+        )
+
+    tickets = list(db.scalars(statement.offset(offset).limit(limit + 1)))
+    response.headers["Cache-Control"] = "no-store"
+    return {"items": tickets[:limit], "has_more": len(tickets) > limit}
 
 
 @router.get(

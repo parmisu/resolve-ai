@@ -15,7 +15,7 @@ in the URL grants no access.
 
 ## 1. Ticket inbox
 
-**Route** `/tickets`
+**Route** `/inbox` (staff interface)
 
 - Put status, category, and priority filters above a paginated list ordered by
   creation time, newest first. Keep filters and page position when returning
