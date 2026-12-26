@@ -8,6 +8,7 @@
   <script src="/inbox-assets/inbox-api.js" defer></script>
   <script src="/inbox-assets/inbox.js" defer></script>
   <script src="/inbox-assets/inbox-review.js" defer></script>
+  <script src="/inbox-assets/inbox-analytics.js" defer></script>
 </head>
 <body>
   <header class="masthead">
@@ -28,6 +29,34 @@
     </form>
 
     <section id="inbox" hidden aria-label="Ticket results">
+      <details id="ticket-analytics" class="panel analytics">
+        <summary>Ticket analytics</summary>
+        <div class="analytics-toolbar">
+          <p class="muted">All tickets you can access, across all dates.</p>
+          <button id="analytics-refresh" type="button">Refresh</button>
+        </div>
+        <p id="analytics-notice" role="status"></p>
+        <div id="analytics-content" hidden>
+          <dl class="analytics-cards">
+            <div>
+              <dt>Total tickets</dt>
+              <dd id="analytics-total"></dd>
+            </div>
+            <div>
+              <dt>Average first response</dt>
+              <dd id="analytics-response"></dd>
+              <dd id="analytics-approval" class="muted"></dd>
+            </div>
+            <div>
+              <dt>Suggestion acceptance</dt>
+              <dd id="analytics-rate"></dd>
+              <dd id="analytics-acceptance-note" class="muted"></dd>
+            </div>
+          </dl>
+          <h2>Status mix</h2>
+          <ul id="analytics-statuses" class="analytics-statuses"></ul>
+        </div>
+      </details>
       <div class="views" role="group" aria-label="Quick views">
         <button type="button" data-view="all" aria-pressed="true">All tickets</button>
         <button type="button" data-view="review" aria-pressed="false">Awaiting review</button>

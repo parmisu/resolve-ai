@@ -373,6 +373,7 @@ class ReviewWorkflow:
                 decided_at,
                 ticket_id=item.ticket_id,
                 ticket_version=item.ticket_version,
+                review_kind=item.kind,
                 decision_id=decision.decision_id,
                 action=decision.action,
                 draft_edited=decision.edited_draft is not None,

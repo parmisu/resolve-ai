@@ -178,6 +178,20 @@ The editor preserves the original draft for comparison. Approvals record
 **Approved for delivery**. Escalation records **Handed off**. The panel shows
 the reviewer and timestamp for a recorded decision.
 
+#### Ticket analytics
+
+Open **Ticket analytics** above the inbox filters to see total tickets and
+the status mix for all tickets visible to your staff account. These counts use
+the same access rules as the inbox.
+
+Customer delivery is not tracked yet. The dashboard shows time from ticket
+creation to its first recorded draft approval as a separate metric, averaged
+across tickets with an approval. Suggestion acceptance is the share of
+recorded response-draft decisions approved as written or after editing.
+Rejected and escalated response drafts count toward the denominator.
+Pending reviews, non-response cases, and older decisions without a recorded
+review type are excluded.
+
 #### Inbox API configuration
 
 The inbox uses the origin that served the page by default. Set

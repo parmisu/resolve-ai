@@ -17,6 +17,7 @@ from app.agents.review_workflow import (
     review_run_id,
 )
 from app.api.dependencies import CurrentUser, DatabaseSession
+from app.api.ticket_analytics import InboxAnalytics, inbox_analytics
 from app.api.ticket_evidence import TicketEvidenceRead, cited_sources, recent_activity
 from app.api.ticket_review import (
     TicketReviewRead,
@@ -183,6 +184,23 @@ def list_inbox(
     tickets = list(db.scalars(statement.offset(offset).limit(limit + 1)))
     response.headers["Cache-Control"] = "no-store"
     return {"items": tickets[:limit], "has_more": len(tickets) > limit}
+
+
+@router.get(
+    "/staff/inbox/analytics",
+    response_model=InboxAnalytics,
+    summary="Get metrics for tickets visible to the signed-in staff member",
+)
+def get_inbox_analytics(
+    db: DatabaseSession, user: CurrentUser, response: Response
+) -> InboxAnalytics:
+    if user.role not in REVIEW_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only staff can view the ticket inbox.",
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return inbox_analytics(db, scoped_tickets(user))
 
 
 def current_review(
