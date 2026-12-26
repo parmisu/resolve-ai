@@ -95,6 +95,23 @@
         <h3 id="classification-title">Classification</h3>
         <dl id="detail-classification"></dl>
       </section>
+      <details id="ai-evidence" class="detail-section">
+        <summary>AI evidence</summary>
+        <p id="evidence-notice" role="status"></p>
+        <button id="evidence-retry" type="button" hidden>Retry evidence</button>
+        <div id="evidence-content" hidden>
+          <h3>Cited sources</h3>
+          <p id="evidence-source-status" class="muted"></p>
+          <ol id="evidence-sources" class="evidence-list"></ol>
+          <h3>Workflow steps</h3>
+          <p id="evidence-activity-note" class="muted"></p>
+          <ol id="evidence-steps" class="timeline"></ol>
+          <h3>Tool calls</h3>
+          <ol id="evidence-tools" class="timeline"></ol>
+          <h3>Errors</h3>
+          <ol id="evidence-errors" class="timeline"></ol>
+        </div>
+      </details>
       <section class="detail-section" aria-labelledby="timeline-title">
         <h3 id="timeline-title">Timeline</h3>
         <p id="detail-timeline-note" class="muted"></p>

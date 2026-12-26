@@ -166,6 +166,12 @@ development, initialize the review checkpoint storage once:
 python -m app.agents.review_checkpoints
 ```
 
+Open **AI evidence** in the ticket details to see the cited policy passages for
+the current ticket version and recorded workflow steps, tool attempts, and
+safe error codes across recent ticket runs. Source links point to the cited
+Git commit. A ticket with no recorded sources or tool activity shows an
+empty state.
+
 ### Endpoints
 
 | Method | Path | Behavior |
