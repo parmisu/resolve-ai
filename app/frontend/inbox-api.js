@@ -55,6 +55,7 @@ const inboxApi = (() => {
   }
 
   return {
+    analytics: (token, signal) => request(inboxPath + "/analytics", token, signal),
     list: (params, token, signal) => request(inboxPath + "?" + new URLSearchParams(params), token, signal),
     detail: (id, token, signal) => request(ticketPath(id), token, signal),
     evidence: (id, token, signal) => request(ticketPath(id) + "/evidence", token, signal),

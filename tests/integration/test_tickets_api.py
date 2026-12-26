@@ -397,6 +397,82 @@ def test_inbox_evidence_projects_only_safe_activity(api, monkeypatch):
     assert "source_code" not in body["tool_calls"][1]
 
 
+@pytest.mark.parametrize("name,expected", [(None, 401), ("alex", 403)])
+def test_inbox_analytics_requires_staff(api, name, expected):
+    response = api["client"].get(
+        "/tickets/staff/inbox/analytics", headers=headers(name) if name else {}
+    )
+    assert response.status_code == expected
+
+
+def test_inbox_analytics_uses_scoped_tickets_and_recorded_suggestion_outcomes(api):
+    cases = [
+        ("open", "response", "approve", 60),
+        ("open", "response", "approve", 600),
+        ("open", "response", "reject", 700),
+        ("open", "security", "handoff", 750),
+        ("open", None, "reject", 800),
+        ("resolved", "response", "handoff", 150),
+        ("resolved", "response", "approve", 180),
+        ("other", "response", "reject", 500),
+    ]
+    for target, kind, action, seconds in cases:
+        ticket = api["session"].get(Ticket, UUID(api[target]))
+        details = {"action": action}
+        if kind:
+            details["review_kind"] = kind
+        api["session"].add(
+            TicketAuditEvent(
+                ticket_id=ticket.id,
+                run_id=uuid4(),
+                event_key="decision:accepted",
+                event_type="review_decision",
+                recorded_at=ticket.created_at + timedelta(seconds=seconds),
+                details=details,
+            )
+        )
+    api["session"].commit()
+    path = "/tickets/staff/inbox/analytics"
+    response = api["client"].get(path, headers=headers("staff"))
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    metrics = response.json()
+    assert metrics["total_tickets"] == 2
+    assert {row["status"]: row["count"] for row in metrics["status_mix"]} == {
+        status.value: 1 if status in (TicketStatus.OPEN, TicketStatus.RESOLVED) else 0
+        for status in TicketStatus
+    }
+    assert metrics["average_first_response_seconds"] is None
+    assert metrics["tickets_with_approval"] == 2
+    assert metrics["average_first_approval_seconds"] == pytest.approx(120)
+    assert metrics["accepted_suggestions"] == 3
+    assert metrics["reviewed_suggestions"] == 5
+    assert metrics["suggestion_acceptance_rate"] == pytest.approx(0.6)
+    assert metrics["unclassified_review_decisions"] == 1
+
+    admin = api["client"].get(path, headers=headers("admin")).json()
+    assert admin["total_tickets"] == 3
+    assert admin["reviewed_suggestions"] == 6
+    assert admin["suggestion_acceptance_rate"] == pytest.approx(0.5)
+
+
+def test_inbox_analytics_returns_empty_metrics_for_staff_with_no_assigned_tickets(api):
+    for target in ("open", "resolved"):
+        ticket = api["session"].get(Ticket, UUID(api[target]))
+        ticket.assigned_agent_id = None
+    api["session"].commit()
+    response = api["client"].get(
+        "/tickets/staff/inbox/analytics", headers=headers("staff")
+    )
+    assert response.status_code == 200
+    metrics = response.json()
+    assert metrics["total_tickets"] == 0
+    assert all(item["count"] == 0 for item in metrics["status_mix"])
+    assert metrics["average_first_approval_seconds"] is None
+    assert metrics["tickets_with_approval"] == 0
+    assert metrics["suggestion_acceptance_rate"] is None
+
+
 def test_inbox_detail_projects_current_fields_and_safe_timeline(api, monkeypatch):
     ticket = api["session"].get(Ticket, UUID(api["open"]))
     ticket.message = "Updated customer message"

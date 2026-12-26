@@ -141,7 +141,10 @@ async function reviewFetch(submission) {
       : "";
     reviewRetry.hidden = !canRetry;
     reviewRefresh.hidden = data.status !== "unavailable";
-    if (recorded) clearEvidence();
+    if (recorded) {
+      clearEvidence();
+      if (analyticsPanel.open) loadAnalytics();
+    }
   } catch (error) {
     if (request.signal.aborted) return;
     if (error.status === 401 || error.status === 403) {

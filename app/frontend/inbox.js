@@ -70,6 +70,7 @@ function showConnect(message) {
   pending?.abort();
   token = "";
   clearResults();
+  clearAnalytics();
   detailRequest?.abort();
   detail.close();
   clearDetail();

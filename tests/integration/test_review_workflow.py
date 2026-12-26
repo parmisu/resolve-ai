@@ -482,6 +482,7 @@ def test_edited_approval_and_server_metadata_survive_reconnect(review_db, draft)
             "decision_id": str(decision.decision_id),
             "reviewer_id": str(staff_id),
             "ticket_version": 1,
+            "review_kind": "response",
             "action": "approve",
             "decided_at": approved.decided_at.isoformat(),
             "draft_edited": True,
