@@ -35,6 +35,10 @@ let offset = 0;
 let pending;
 let detailRequest;
 let selectedTicketId;
+let detailVersion;
+let evidenceRequest;
+let evidenceLoaded = false;
+const evidencePanel = byId("ai-evidence");
 
 const filterLabels = {
   status: "All statuses",
@@ -121,7 +125,152 @@ function renderMetadata(id, metadata) {
   }
 }
 
+const evidenceSourceMessages = {
+  available: "Citations for ticket version ",
+  not_recorded: "No cited sources recorded for this ticket version.",
+  handoff_required: "This case requires staff handoff.",
+  unavailable: "Cited sources could not be loaded.",
+};
+
+function clearEvidence() {
+  evidenceRequest?.abort();
+  evidenceRequest = undefined;
+  evidenceLoaded = false;
+  evidencePanel.open = false;
+  byId("evidence-content").hidden = true;
+  byId("evidence-retry").hidden = true;
+  for (const id of ["notice", "source-status", "activity-note", "sources", "steps", "tools", "errors"]) {
+    byId("evidence-" + id).replaceChildren();
+  }
+}
+
+function renderActivity(id, entries, emptyMessage) {
+  const list = byId(id);
+  list.replaceChildren();
+  if (!entries.length) {
+    const item = document.createElement("li");
+    item.textContent = emptyMessage;
+    list.append(item);
+    return;
+  }
+  for (const [entry, summary] of entries) {
+    const item = document.createElement("li");
+    const time = document.createElement("time");
+    time.dateTime = entry.recorded_at;
+    time.textContent = dateFormat.format(new Date(entry.recorded_at))
+      + " · Run " + entry.run_id.slice(0, 8);
+    item.append(summary, time);
+    list.append(item);
+  }
+}
+
+function renderEvidence(data) {
+  const status = evidenceSourceMessages[data.source_status];
+  byId("evidence-source-status").textContent = data.source_status === "available"
+    ? status + data.ticket_version + "."
+    : status;
+
+  const sources = byId("evidence-sources");
+  sources.replaceChildren();
+  for (const source of data.sources) {
+    const item = document.createElement("li");
+    const title = document.createElement("strong");
+    const context = document.createElement("p");
+    const quote = document.createElement("blockquote");
+    title.textContent = source.source_id + " · " + source.title;
+    context.className = "muted";
+    context.textContent = [...source.section_path, "Version " + source.document_version].join(" · ");
+    quote.textContent = source.quote;
+    item.append(title, context, quote);
+    if (/^https:\/\/github\.com\/parmisu\/resolve-ai\/blob\/[0-9a-f]{40}\/data\/knowledge_base\//.test(source.source_url)) {
+      const link = document.createElement("a");
+      link.href = source.source_url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "Open source at this commit";
+      item.append(link);
+    }
+    sources.append(item);
+  }
+
+  byId("evidence-activity-note").textContent = data.older_activity_available
+    ? "Showing recent activity across ticket runs. Older records are available in the audit log."
+    : "Recorded activity across ticket runs.";
+  renderActivity("evidence-steps", data.workflow_steps.map((step) => [
+    step,
+    label(step.route) + " · " + label(step.status)
+      + (step.status === "failed" && step.reason ? " · " + label(step.reason) : "")
+      + (step.fallback && step.fallback !== "none" ? " · Next: " + label(step.fallback) : ""),
+  ]), "No workflow steps recorded.");
+  renderActivity("evidence-tools", data.tool_calls.map((call) => [
+    call,
+    label(call.tool) + " · Attempt " + call.attempt + " · " + label(call.outcome)
+      + (call.duration_ms === null ? "" : " · " + call.duration_ms + " ms"),
+  ]), "No tool calls recorded.");
+  renderActivity("evidence-errors", data.tool_calls.filter((call) => call.error_code).map((call) => [
+    call,
+    label(call.tool) + " · Attempt " + call.attempt + " · " + label(call.error_code)
+      + (call.retryable ? " · Retryable" : ""),
+  ]), "No tool errors recorded.");
+  byId("evidence-content").hidden = false;
+}
+
+async function loadEvidence() {
+  if (evidenceRequest || evidenceLoaded) return;
+  const request = new AbortController();
+  evidenceRequest = request;
+  const notice = byId("evidence-notice");
+  const retry = byId("evidence-retry");
+  retry.hidden = true;
+  notice.textContent = "Loading AI evidence…";
+  try {
+    const path = "/tickets/staff/inbox/" + encodeURIComponent(selectedTicketId) + "/evidence";
+    const response = await fetch(path, {
+      headers: { Authorization: "Bearer " + token },
+      signal: request.signal,
+      cache: "no-store",
+    });
+    if (request.signal.aborted) return;
+    if (response.status === 401 || response.status === 403) {
+      showConnect("Staff access is required. Reconnect to view the inbox.");
+      return;
+    }
+    if (response.status === 404) {
+      clearDetail();
+      byId("detail-notice").textContent = "This ticket is no longer available in your inbox.";
+      loadPage();
+      return;
+    }
+    if (!response.ok) throw new Error("Evidence request failed");
+    const data = await response.json();
+    if (request.signal.aborted) return;
+    if (data.ticket_version !== detailVersion) {
+      clearDetail();
+      byId("detail-notice").textContent = "This ticket changed. Reload its details.";
+      byId("detail-retry").hidden = false;
+      return;
+    }
+    renderEvidence(data);
+    notice.textContent = "";
+    retry.hidden = data.source_status !== "unavailable";
+    evidenceLoaded = retry.hidden;
+  } catch {
+    if (request.signal.aborted) return;
+    notice.textContent = "Could not load AI evidence.";
+    retry.hidden = false;
+  } finally {
+    if (evidenceRequest === request) evidenceRequest = undefined;
+  }
+}
+
+evidencePanel.addEventListener("toggle", () => {
+  if (evidencePanel.open && detail.open && !byId("detail-content").hidden) loadEvidence();
+});
+byId("evidence-retry").addEventListener("click", loadEvidence);
+
 function clearDetail() {
+  clearEvidence();
+  detailVersion = undefined;
   byId("detail-content").hidden = true;
   for (const id of ["detail-workflow", "detail-classification", "detail-timeline"]) {
     byId(id).replaceChildren();
@@ -132,6 +281,7 @@ function clearDetail() {
 }
 
 function renderDetail(ticket) {
+  detailVersion = ticket.version;
   renderMetadata("detail-workflow", [
     ["Ticket status", label(ticket.status)],
     ["Human review", reviewLabels[ticket.review_status]],

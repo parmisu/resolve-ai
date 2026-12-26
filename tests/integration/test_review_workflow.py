@@ -9,6 +9,7 @@ from threading import Barrier
 from uuid import uuid4
 
 import pytest
+from fastapi import Response
 from sqlalchemy import create_engine, delete, select, text
 from sqlalchemy.orm import sessionmaker
 
@@ -157,6 +158,17 @@ def test_response_pauses_and_resumes_from_persisted_checkpoint(
     assert pending.decided_at is None
     assert pending.approved_draft is None
     assert pending.item.draft == draft
+    with sessions() as session:
+        evidence = tickets.get_inbox_evidence(
+            ticket_id, session, session.get(User, staff_id), Response()
+        )
+    assert evidence.source_status == "available"
+    assert evidence.ticket_version == 1
+    assert evidence.sources[0].source_id == "S1"
+    assert evidence.sources[0].quote == draft.sources[0].quote
+    assert evidence.sources[0].source_url == draft.sources[0].citation.source_url
+    assert evidence.workflow_steps == evidence.tool_calls == []
+
     decision = decision_for(pending)
     identity = dict(actor_id=staff_id, ticket_id=ticket_id, run_id=pending.item.run_id)
     with open_workflow() as workflow:

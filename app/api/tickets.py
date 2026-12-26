@@ -4,13 +4,15 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from psycopg import Error as PsycopgError
+from pydantic import ValidationError
 from sqlalchemy import String, cast, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.agents.review_checkpoints import open_review_workflow
-from app.agents.review_workflow import ReviewWorkflowError, review_run_id
+from app.agents.review_workflow import ReviewOutcome, ReviewWorkflowError, review_run_id
 from app.api.dependencies import CurrentUser, DatabaseSession
+from app.api.ticket_evidence import TicketEvidenceRead, cited_sources, recent_activity
 from app.audit import record_ticket_transition
 from app.models import Customer, Ticket, TicketAuditEvent, User
 from app.models.enums import TicketCategory, TicketPriority, TicketStatus, UserRole
@@ -172,9 +174,9 @@ def list_inbox(
     return {"items": tickets[:limit], "has_more": len(tickets) > limit}
 
 
-def current_review_status(ticket: Ticket, user: User):
+def current_review(ticket: Ticket, user: User) -> tuple[ReviewOutcome | None, str]:
     if ticket.status in (TicketStatus.RESOLVED, TicketStatus.CLOSED):
-        return "not_applicable"
+        return None, "not_applicable"
     try:
         with open_review_workflow() as workflow:
             outcome = workflow.get(
@@ -188,15 +190,19 @@ def current_review_status(ticket: Ticket, user: User):
                 status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found."
             ) from None
         if exc.code == "review_not_found":
-            return "not_started"
-        return "unavailable"
-    except (PsycopgError, SQLAlchemyError):
-        return "unavailable"
+            return None, "not_started"
+        return None, "unavailable"
+    except (PsycopgError, SQLAlchemyError, ValidationError):
+        return None, "unavailable"
     if outcome.phase == "pending" and outcome.item.expires_at <= datetime.now(
         timezone.utc
     ):
-        return "expired"
-    return outcome.phase
+        return outcome, "expired"
+    return outcome, outcome.phase
+
+
+def current_review_status(ticket: Ticket, user: User) -> str:
+    return current_review(ticket, user)[1]
 
 
 @router.get(
@@ -259,6 +265,45 @@ def get_inbox_ticket(
         review_status=review_status,
         timeline=timeline,
         older_events_available=len(events) > timeline_limit,
+    )
+
+
+@router.get(
+    "/staff/inbox/{ticket_id}/evidence",
+    response_model=TicketEvidenceRead,
+    summary="Get cited sources and recorded AI activity for a staff ticket",
+)
+def get_inbox_evidence(
+    ticket_id: UUID,
+    db: DatabaseSession,
+    user: CurrentUser,
+    response: Response,
+) -> TicketEvidenceRead:
+    if user.role not in REVIEW_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only staff can view the ticket inbox.",
+        )
+    ticket = get_ticket(ticket_id=ticket_id, db=db, user=user)
+    outcome, review_status = current_review(ticket, user)
+    sources = cited_sources(outcome)
+    source_status = "not_recorded"
+    if sources:
+        source_status = "available"
+    elif review_status == "unavailable":
+        source_status = "unavailable"
+    elif outcome is not None and outcome.item.kind != "response":
+        source_status = "handoff_required"
+
+    steps, calls, older_activity = recent_activity(db, ticket.id)
+    response.headers["Cache-Control"] = "no-store"
+    return TicketEvidenceRead(
+        ticket_version=ticket.version,
+        source_status=source_status,
+        sources=sources,
+        workflow_steps=steps,
+        tool_calls=calls,
+        older_activity_available=older_activity,
     )
 
 

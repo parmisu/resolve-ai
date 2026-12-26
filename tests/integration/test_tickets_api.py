@@ -300,6 +300,103 @@ def test_inbox_detail_requires_ticket_scoped_staff(api, name, target, expected):
     assert response.status_code == expected
 
 
+@pytest.mark.parametrize(
+    "name,target,expected",
+    [(None, "open", 401), ("alex", "open", 403), ("staff", "other", 404)],
+)
+def test_inbox_evidence_requires_ticket_scoped_staff(api, name, target, expected):
+    response = api["client"].get(
+        f"/tickets/staff/inbox/{api[target]}/evidence",
+        headers=headers(name) if name else {},
+    )
+    assert response.status_code == expected
+
+
+def test_inbox_evidence_projects_only_safe_activity(api, monkeypatch):
+    monkeypatch.setattr(
+        tickets, "current_review", lambda ticket, user: (None, "unavailable")
+    )
+    run_id = uuid4()
+    at = datetime.now(timezone.utc)
+    rows = [
+        ("started", "router_transition", {"route": "knowledge", "to_state": "running"}),
+        (
+            "attempt:1:started",
+            "tool_attempt_started",
+            {"attempt": 1, "tool": "retrieval"},
+        ),
+        (
+            "attempt:1:finished",
+            "tool_attempt_finished",
+            {
+                "attempt": 1,
+                "tool": "retrieval",
+                "outcome": "error",
+                "duration_ms": 12,
+                "error_code": "dependency_timeout",
+                "retryable": True,
+                "source_code": "internal diagnostic",
+            },
+        ),
+        (
+            "attempt:2:started",
+            "tool_attempt_started",
+            {"attempt": 2, "tool": "retrieval"},
+        ),
+        (
+            "finished",
+            "router_transition",
+            {
+                "route": "knowledge",
+                "to_state": "failed",
+                "reason": "tool_failed",
+                "fallback_route": "human_review",
+                "actor_id": "private identifier",
+            },
+        ),
+    ]
+    for index, (key, kind, details) in enumerate(rows):
+        api["session"].add(
+            TicketAuditEvent(
+                ticket_id=UUID(api["open"]),
+                run_id=run_id,
+                event_key=key,
+                event_type=kind,
+                recorded_at=at + timedelta(seconds=index),
+                details=details,
+            )
+        )
+    api["session"].add(
+        TicketAuditEvent(
+            ticket_id=UUID(api["other"]),
+            run_id=uuid4(),
+            event_key="started",
+            event_type="router_transition",
+            details={"route": "knowledge", "to_state": "running"},
+        )
+    )
+    api["session"].commit()
+
+    response = api["client"].get(
+        f"/tickets/staff/inbox/{api['open']}/evidence", headers=headers("staff")
+    )
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert body["source_status"] == "unavailable"
+    assert body["sources"] == []
+    assert [step["status"] for step in body["workflow_steps"]] == ["failed", "running"]
+    assert body["workflow_steps"][0]["fallback"] == "human_review"
+    assert "actor_id" not in body["workflow_steps"][0]
+    assert [(call["attempt"], call["outcome"]) for call in body["tool_calls"]] == [
+        (2, "started"),
+        (1, "error"),
+    ]
+    assert body["tool_calls"][1]["error_code"] == "dependency_timeout"
+    assert body["tool_calls"][1]["retryable"] is True
+    assert "source_code" not in body["tool_calls"][1]
+
+
 def test_inbox_detail_projects_current_fields_and_safe_timeline(api, monkeypatch):
     ticket = api["session"].get(Ticket, UUID(api["open"]))
     ticket.message = "Updated customer message"
