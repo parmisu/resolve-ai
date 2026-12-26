@@ -178,6 +178,20 @@ The editor preserves the original draft for comparison. Approvals record
 **Approved for delivery**. Escalation records **Handed off**. The panel shows
 the reviewer and timestamp for a recorded decision.
 
+#### Inbox API configuration
+
+The inbox uses the origin that served the page by default. Set
+`INBOX_API_BASE_URL` on the server that serves the inbox to use a same-origin
+proxy prefix such as `/gateway` or a separate API such as
+`https://api.example.com`. HTTP is supported for local loopback testing.
+The prefix should route to the API root, before `/tickets`.
+
+For a separate API origin, set `INBOX_ALLOWED_ORIGINS` on the API server to a
+JSON list of the frontend origins allowed to make requests. For example,
+`INBOX_ALLOWED_ORIGINS='["http://127.0.0.1:8001"]'` allows that local inbox.
+Restart the configured servers and reload the inbox after making changes.
+With the default settings, the inbox runs on the same origin.
+
 ### Endpoints
 
 | Method | Path | Behavior |

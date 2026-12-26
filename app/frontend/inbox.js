@@ -62,6 +62,10 @@ function clearResults() {
   byId("rows").replaceChildren();
 }
 
+function requestErrorMessage(error, fallback) {
+  return error instanceof InboxConfigError ? error.message : fallback;
+}
+
 function showConnect(message) {
   pending?.abort();
   token = "";
@@ -224,25 +228,7 @@ async function loadEvidence() {
   retry.hidden = true;
   notice.textContent = "Loading AI evidence…";
   try {
-    const path = "/tickets/staff/inbox/" + encodeURIComponent(selectedTicketId) + "/evidence";
-    const response = await fetch(path, {
-      headers: { Authorization: "Bearer " + token },
-      signal: request.signal,
-      cache: "no-store",
-    });
-    if (request.signal.aborted) return;
-    if (response.status === 401 || response.status === 403) {
-      showConnect("Staff access is required. Reconnect to view the inbox.");
-      return;
-    }
-    if (response.status === 404) {
-      clearDetail();
-      byId("detail-notice").textContent = "This ticket is no longer available in your inbox.";
-      loadPage();
-      return;
-    }
-    if (!response.ok) throw new Error("Evidence request failed");
-    const data = await response.json();
+    const data = await inboxApi.evidence(selectedTicketId, token, request.signal);
     if (request.signal.aborted) return;
     if (data.ticket_version !== detailVersion) {
       clearDetail();
@@ -254,9 +240,19 @@ async function loadEvidence() {
     notice.textContent = "";
     retry.hidden = data.source_status !== "unavailable";
     evidenceLoaded = retry.hidden;
-  } catch {
+  } catch (error) {
     if (request.signal.aborted) return;
-    notice.textContent = "Could not load AI evidence.";
+    if (error.status === 401 || error.status === 403) {
+      showConnect("Staff access is required. Reconnect to view the inbox.");
+      return;
+    }
+    if (error.status === 404) {
+      clearDetail();
+      byId("detail-notice").textContent = "This ticket is no longer available in your inbox.";
+      loadPage();
+      return;
+    }
+    notice.textContent = requestErrorMessage(error, "Could not load AI evidence.");
     retry.hidden = false;
   } finally {
     if (evidenceRequest === request) evidenceRequest = undefined;
@@ -331,30 +327,23 @@ async function loadDetail() {
   const notice = byId("detail-notice");
   notice.textContent = "Loading ticket details…";
   try {
-    const response = await fetch("/tickets/staff/inbox/" + encodeURIComponent(selectedTicketId), {
-      headers: { Authorization: "Bearer " + token },
-      signal: request.signal,
-      cache: "no-store",
-    });
+    const ticket = await inboxApi.detail(selectedTicketId, token, request.signal);
     if (request.signal.aborted) return;
-    if (response.status === 401 || response.status === 403) {
+    renderDetail(ticket);
+    notice.textContent = "";
+  } catch (error) {
+    if (request.signal.aborted) return;
+    if (error.status === 401 || error.status === 403) {
       showConnect("Staff access is required. Reconnect to view the inbox.");
       return;
     }
-    if (response.status === 404) {
+    if (error.status === 404) {
       notice.textContent = "This ticket is no longer available in your inbox.";
       loadPage();
       return;
     }
-    if (!response.ok) throw new Error("Ticket request failed");
-    const ticket = await response.json();
-    if (request.signal.aborted) return;
-    renderDetail(ticket);
-    notice.textContent = "";
-  } catch {
-    if (request.signal.aborted) return;
     clearDetail();
-    notice.textContent = "Could not load ticket details.";
+    notice.textContent = requestErrorMessage(error, "Could not load ticket details.");
     byId("detail-retry").hidden = false;
   } finally {
     if (detailRequest === request) detailRequest = undefined;
@@ -434,25 +423,19 @@ async function loadPage() {
   pending = request;
   clearResults();
   showNotice("Loading tickets…");
-  const params = new URLSearchParams({ ...applied, limit: pageSize, offset });
+  const params = { ...applied, limit: pageSize, offset };
   try {
-    const response = await fetch("/tickets/staff/inbox?" + params, {
-      headers: { Authorization: "Bearer " + token },
-      signal: request.signal,
-      cache: "no-store",
-    });
+    const page = await inboxApi.list(params, token, request.signal);
+    if (!request.signal.aborted) renderRows(page.items, page.has_more);
+  } catch (error) {
     if (request.signal.aborted) return;
-    if (response.status === 401 || response.status === 403) {
-      showConnect(response.status === 401
+    if (error.status === 401 || error.status === 403) {
+      showConnect(error.status === 401
         ? "The development token was rejected. Check the token and try again."
         : "A support agent or administrator token is required.");
       return;
     }
-    if (!response.ok) throw new Error("Inbox request failed");
-    const page = await response.json();
-    if (!request.signal.aborted) renderRows(page.items, page.has_more);
-  } catch {
-    if (!request.signal.aborted) showNotice("Could not load tickets.", true);
+    showNotice(requestErrorMessage(error, "Could not load tickets."), true);
   } finally {
     if (pending === request) pending = undefined;
   }
