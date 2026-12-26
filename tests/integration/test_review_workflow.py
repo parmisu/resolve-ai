@@ -10,14 +10,18 @@ from uuid import uuid4
 
 import pytest
 from fastapi import Response
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, delete, select, text
 from sqlalchemy.orm import sessionmaker
 
 from app.agents import review_checkpoints, review_journal
 from app.agents.review_workflow import ReviewDecision, ReviewWorkflowError
 from app.api import tickets
+from app.api.dependencies import get_current_user
 from app.audit import AuditWriteError
 from app.config import get_settings
+from app.database import get_db
+from app.main import app
 from app.models import Customer, Ticket, TicketAuditEvent, User
 from app.models.enums import UserRole
 from app.retrieval.draft_schemas import DraftParagraph, DraftReady, DraftSource
@@ -182,6 +186,124 @@ def test_response_pauses_and_resumes_from_persisted_checkpoint(
         assert workflow.resume(**identity, decision=decision) == approved
         with pytest.raises(ReviewWorkflowError, match="review_already_decided"):
             workflow.resume(**identity, decision=decision_for(pending, "reject"))
+
+
+@pytest.mark.parametrize(
+    "kind,action,edited,expected",
+    [
+        ("response", "approve", False, "approved_for_delivery"),
+        ("response", "approve", True, "approved_for_delivery"),
+        ("response", "reject", False, "rejected"),
+        ("security", "handoff", False, "handed_off"),
+    ],
+)
+def test_staff_review_http_decisions(
+    review_db, draft, monkeypatch, kind, action, edited, expected
+):
+    open_workflow, sessions, staff_id, customer_id, ticket_id, other_id = review_db
+    monkeypatch.setattr(tickets, "open_review_workflow", open_workflow)
+    with open_workflow() as workflow:
+        pending = workflow.start(
+            actor_id=staff_id,
+            ticket_id=ticket_id,
+            ticket_version=1,
+            kind=kind,
+            draft=draft if kind == "response" else None,
+        )
+
+    def db_override():
+        with sessions() as session:
+            yield session
+
+    actor_id = staff_id
+
+    def user_override():
+        with sessions() as session:
+            return session.get(User, actor_id)
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, db_override)
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, user_override)
+    path = f"/tickets/staff/inbox/{ticket_id}/review"
+    payload = {
+        "run_id": str(pending.item.run_id),
+        "ticket_version": 1,
+        "action": action,
+        "decision_id": str(uuid4()),
+        "reviewed_content_sha256": pending.item.content_sha256,
+    }
+    if edited:
+        payload["edited_paragraphs"] = [
+            {
+                "text": "Open the project page and select New project.",
+                "source_ids": ["S1"],
+            }
+        ]
+    with TestClient(app) as client:
+        state = client.get(path)
+        assert state.status_code == 200
+        assert state.json()["status"] == "pending"
+        assert state.json()["content_sha256"] == pending.item.content_sha256
+        assert ("approve" in state.json()["allowed_actions"]) == (kind == "response")
+
+        if kind != "response":
+            denied = client.post(
+                path + "/decisions", json={**payload, "action": "approve"}
+            )
+            assert denied.status_code == 409
+        if edited:
+            invalid = client.post(
+                path + "/decisions",
+                json={
+                    **payload,
+                    "edited_paragraphs": [
+                        {"text": "Unknown reference", "source_ids": ["S2"]}
+                    ],
+                },
+            )
+            assert invalid.status_code == 422
+
+        actor_id = customer_id
+        assert client.post(path + "/decisions", json=payload).status_code == 403
+        actor_id = staff_id
+        assert (
+            client.post(
+                f"/tickets/staff/inbox/{other_id}/review/decisions", json=payload
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                path + "/decisions", json={**payload, "ticket_version": 2}
+            ).status_code
+            == 409
+        )
+
+        saved = client.post(path + "/decisions", json=payload)
+        assert saved.status_code == 200
+        assert saved.headers["cache-control"] == "no-store"
+        body = saved.json()
+        assert body["status"] == expected
+        assert body["decision_id"] == payload["decision_id"]
+        assert body["reviewer_id"] == str(staff_id)
+        assert body["decided_at"]
+        assert body["allowed_actions"] == []
+        assert client.get(path).json() == body
+        assert client.post(path + "/decisions", json=payload).json() == body
+        assert (
+            client.post(
+                path + "/decisions", json={**payload, "decision_id": str(uuid4())}
+            ).status_code
+            == 409
+        )
+
+    if edited:
+        assert body["approved_paragraphs"] == payload["edited_paragraphs"]
+        assert body["original_paragraphs"][0]["text"] == draft.paragraphs[0].text
+        with open_workflow() as workflow:
+            saved = workflow.get(
+                actor_id=staff_id, ticket_id=ticket_id, run_id=pending.item.run_id
+            )
+        assert saved.approved_draft.sources == draft.sources
 
 
 @pytest.mark.parametrize("kind", ["refund", "account_change", "security"])

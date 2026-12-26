@@ -109,6 +109,18 @@ dd { margin: .15rem 0 0; overflow-wrap: anywhere; }
 .timeline li:last-child { padding-bottom: .45rem; }
 .timeline time { display: block; margin-top: .15rem; }
 #detail-message { white-space: pre-wrap; overflow-wrap: anywhere; }
+#ticket-review > summary { cursor: pointer; font-weight: 750; }
+#review-notice:empty, #review-record:empty { display: none; }
+#review-status { margin-top: 1rem; }
+.review-text p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.review-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1rem; }
+.review-field { display: block; margin-bottom: .8rem; }
+.review-field textarea {
+  display: block; width: 100%; margin: .35rem 0; padding: .65rem; resize: vertical;
+  border: 1px solid var(--line); border-radius: .45rem; font: inherit;
+}
+.review-fieldset { margin: .4rem 0 .8rem; border: 1px solid var(--line); }
+.review-fieldset label { display: inline-flex; align-items: center; gap: .3rem; margin-right: .8rem; }
 #ai-evidence > summary { cursor: pointer; font-weight: 750; }
 #evidence-content h3 { margin-top: 1rem; }
 #evidence-notice:empty, .evidence-list:empty { display: none; }

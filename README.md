@@ -172,6 +172,12 @@ safe error codes across recent ticket runs. Source links point to the cited
 Git commit. A ticket with no recorded sources or tool activity shows an
 empty state.
 
+For a ticket with a pending review, open **Human review** to approve the
+original draft, edit and approve, reject, or escalate for staff handling.
+The editor preserves the original draft for comparison. Approvals record
+**Approved for delivery**. Escalation records **Handed off**. The panel shows
+the reviewer and timestamp for a recorded decision.
+
 ### Endpoints
 
 | Method | Path | Behavior |
