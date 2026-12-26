@@ -269,6 +269,7 @@ evidencePanel.addEventListener("toggle", () => {
 byId("evidence-retry").addEventListener("click", loadEvidence);
 
 function clearDetail() {
+  clearReview();
   clearEvidence();
   detailVersion = undefined;
   byId("detail-content").hidden = true;

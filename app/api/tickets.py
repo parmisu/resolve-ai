@@ -10,9 +10,20 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.agents.review_checkpoints import open_review_workflow
-from app.agents.review_workflow import ReviewOutcome, ReviewWorkflowError, review_run_id
+from app.agents.review_workflow import (
+    ReviewDecision,
+    ReviewOutcome,
+    ReviewWorkflowError,
+    review_run_id,
+)
 from app.api.dependencies import CurrentUser, DatabaseSession
 from app.api.ticket_evidence import TicketEvidenceRead, cited_sources, recent_activity
+from app.api.ticket_review import (
+    TicketReviewRead,
+    TicketReviewRequest,
+    TicketReviewStatus,
+    review_view,
+)
 from app.audit import record_ticket_transition
 from app.models import Customer, Ticket, TicketAuditEvent, User
 from app.models.enums import TicketCategory, TicketPriority, TicketStatus, UserRole
@@ -174,7 +185,9 @@ def list_inbox(
     return {"items": tickets[:limit], "has_more": len(tickets) > limit}
 
 
-def current_review(ticket: Ticket, user: User) -> tuple[ReviewOutcome | None, str]:
+def current_review(
+    ticket: Ticket, user: User
+) -> tuple[ReviewOutcome | None, TicketReviewStatus]:
     if ticket.status in (TicketStatus.RESOLVED, TicketStatus.CLOSED):
         return None, "not_applicable"
     try:
@@ -216,12 +229,7 @@ def get_inbox_ticket(
     user: CurrentUser,
     response: Response,
 ):
-    if user.role not in REVIEW_ROLES:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only staff can view the ticket inbox.",
-        )
-    ticket = get_ticket(ticket_id=ticket_id, db=db, user=user)
+    ticket = get_staff_ticket(ticket_id, db, user)
     review_status = current_review_status(ticket, user)
 
     timeline_limit = 50
@@ -279,12 +287,7 @@ def get_inbox_evidence(
     user: CurrentUser,
     response: Response,
 ) -> TicketEvidenceRead:
-    if user.role not in REVIEW_ROLES:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only staff can view the ticket inbox.",
-        )
-    ticket = get_ticket(ticket_id=ticket_id, db=db, user=user)
+    ticket = get_staff_ticket(ticket_id, db, user)
     outcome, review_status = current_review(ticket, user)
     sources = cited_sources(outcome)
     source_status = "not_recorded"
@@ -305,6 +308,85 @@ def get_inbox_evidence(
         tool_calls=calls,
         older_activity_available=older_activity,
     )
+
+
+def get_staff_ticket(ticket_id: UUID, db: DatabaseSession, user: CurrentUser) -> Ticket:
+    if user.role not in REVIEW_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only staff can view the ticket inbox.",
+        )
+    return get_ticket(ticket_id=ticket_id, db=db, user=user)
+
+
+@router.get(
+    "/staff/inbox/{ticket_id}/review",
+    response_model=TicketReviewRead,
+    summary="Get the review for the current ticket version",
+)
+def get_inbox_review(
+    ticket_id: UUID, db: DatabaseSession, user: CurrentUser, response: Response
+) -> TicketReviewRead:
+    ticket = get_staff_ticket(ticket_id, db, user)
+    outcome, review_status = current_review(ticket, user)
+    response.headers["Cache-Control"] = "no-store"
+    return review_view(ticket.version, outcome, review_status)
+
+
+@router.post(
+    "/staff/inbox/{ticket_id}/review/decisions",
+    response_model=TicketReviewRead,
+    summary="Record an authorized review decision",
+)
+def decide_inbox_review(
+    ticket_id: UUID,
+    payload: TicketReviewRequest,
+    db: DatabaseSession,
+    user: CurrentUser,
+    response: Response,
+) -> TicketReviewRead:
+    ticket = get_staff_ticket(ticket_id, db, user)
+    if (
+        ticket.version != payload.ticket_version
+        or payload.run_id != review_run_id(ticket.id, ticket.version)
+        or ticket.status in (TicketStatus.RESOLVED, TicketStatus.CLOSED)
+    ):
+        raise HTTPException(status_code=409, detail="stale_ticket")
+
+    try:
+        with open_review_workflow() as workflow:
+            identity = dict(
+                actor_id=user.id, ticket_id=ticket.id, run_id=payload.run_id
+            )
+            if payload.edited_paragraphs is None:
+                decision = ReviewDecision(
+                    decision_id=payload.decision_id,
+                    action=payload.action,
+                    reviewed_content_sha256=payload.reviewed_content_sha256,
+                )
+            else:
+                review = workflow.get(**identity)
+                decision = payload.to_decision(review)
+            outcome = workflow.resume(**identity, decision=decision)
+    except ReviewWorkflowError as exc:
+        if exc.code in {"access_denied", "review_not_found"}:
+            raise HTTPException(status_code=404, detail="Review not found.") from None
+        if exc.code in {
+            "stale_ticket",
+            "content_mismatch",
+            "review_expired",
+            "review_already_decided",
+            "staff_handoff_required",
+        }:
+            raise HTTPException(status_code=409, detail=exc.code) from None
+        if exc.code == "invalid_draft_edit":
+            raise HTTPException(status_code=422, detail=exc.code) from None
+        raise HTTPException(status_code=503, detail="review_unavailable") from None
+    except (PsycopgError, SQLAlchemyError, ValidationError):
+        raise HTTPException(status_code=503, detail="review_unavailable") from None
+
+    response.headers["Cache-Control"] = "no-store"
+    return review_view(ticket.version, outcome, outcome.phase)
 
 
 @router.get(

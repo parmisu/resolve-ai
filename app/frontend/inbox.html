@@ -6,6 +6,7 @@
   <title>Ticket inbox · ResolveAI</title>
   <link rel="stylesheet" href="/inbox-assets/inbox.css">
   <script src="/inbox-assets/inbox.js" defer></script>
+  <script src="/inbox-assets/inbox-review.js" defer></script>
 </head>
 <body>
   <header class="masthead">
@@ -95,6 +96,39 @@
         <h3 id="classification-title">Classification</h3>
         <dl id="detail-classification"></dl>
       </section>
+      <details id="ticket-review" class="detail-section">
+        <summary>Human review</summary>
+        <p id="review-notice" role="status"></p>
+        <button id="review-refresh" type="button" hidden>Reload review</button>
+        <button id="review-retry" type="button" hidden>Retry same decision</button>
+        <div id="review-content" hidden>
+          <h3 id="review-status"></h3>
+          <p id="review-record" class="muted"></p>
+          <section id="review-original" hidden>
+            <h4>Original draft</h4>
+            <div id="review-original-text" class="review-text"></div>
+            <button id="review-evidence-link" type="button">View cited sources</button>
+          </section>
+          <section id="review-approved" hidden>
+            <h4>Approved draft</h4>
+            <div id="review-approved-text" class="review-text"></div>
+          </section>
+          <form id="review-editor" hidden>
+            <h4>Edit draft</h4>
+            <div id="review-fields"></div>
+            <div class="review-actions">
+              <button type="submit" class="primary">Approve edited draft</button>
+              <button id="review-cancel" type="button">Cancel edit</button>
+            </div>
+          </form>
+          <div id="review-actions" class="review-actions" hidden>
+            <button id="review-approve" type="button" class="primary">Approve</button>
+            <button id="review-edit" type="button">Edit draft</button>
+            <button id="review-reject" type="button">Reject</button>
+            <button id="review-escalate" type="button">Escalate</button>
+          </div>
+        </div>
+      </details>
       <details id="ai-evidence" class="detail-section">
         <summary>AI evidence</summary>
         <p id="evidence-notice" role="status"></p>

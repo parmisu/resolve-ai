@@ -71,15 +71,15 @@ in the URL grants no access.
 
 ## 4. Reviewer actions
 
-**Route** `/tickets/:ticketId/reviews/:runId`
+**Location** **Human review** in the ticket details dialog.
 
 - A pending response review shows the original draft and links to its evidence.
   **Edit draft** starts a local edit and preserves the original for comparison.
   Let the reviewer change text and remove unused citations while retaining
   source identity and provenance for citations they keep.
 - **Approve** submits the displayed draft. **Approve edited draft** submits the
-  edited version. **Reject** and **Hand off** are separate actions. Refund,
-  account-change, and security requests offer **Reject** and **Hand off**;
+  edited version. **Reject** and **Escalate** are separate actions. Refund,
+  account-change, and security requests offer **Reject** and **Escalate**;
   keep approval unavailable. A successful approval displays
   **Approved for delivery**. Show **Handed off** after the server records that
   decision, with any queue assignment shown only when it exists.
@@ -98,9 +98,9 @@ in the URL grants no access.
 |---|---|
 | Inbox and ticket details | Ticket list and detail APIs return the public ticket shape. Status, category, and priority filters exist. A scoped staff response is needed for assignment, category, priority, and escalation metadata. |
 | Priority, close, and administrator assignment | Ticket APIs support these versioned actions. The reviewer picker needs a scoped directory of active support agents. |
-| Find a ticket's current review | Needs an authenticated API for review discovery. The internal review service reads a persisted run by ID. |
+| Find a ticket's current review | The staff review endpoint reads the persisted review for the current ticket version. |
 | Evidence | Cited draft sources are stored in review state. An authorized evidence response must provide safe summaries for blocked outcomes. The current conflict guardrail abstains and does not expose competing quotes to the UI. |
-| Approve, edit, reject, and hand off | The review service accepts these decisions internally and persists outcomes. An authenticated staff API must connect it to the UI. Customer delivery is a separate operation. |
+| Approve, edit, reject, and hand off | The staff review panel submits versioned decisions to the authenticated API. Approval records readiness for a separate delivery operation. |
 
 ## UI acceptance checks
 
