@@ -118,49 +118,9 @@ async function reviewFetch(submission) {
   reviewRetry.hidden = true;
   reviewNotice.textContent = submission ? "Saving decision…" : "Loading review…";
   try {
-    const path = "/tickets/staff/inbox/" + encodeURIComponent(selectedTicketId) + "/review";
-    const headers = { Authorization: "Bearer " + token };
-    const response = await fetch(submission ? path + "/decisions" : path, {
-      headers: submission ? { ...headers, "Content-Type": "application/json" } : headers,
-      method: submission ? "POST" : "GET",
-      body: submission ? JSON.stringify(submission) : undefined,
-      signal: request.signal,
-      cache: "no-store",
-    });
-    if (request.signal.aborted) return;
-    if (response.status === 401 || response.status === 403) {
-      showConnect("Staff access is required. Reconnect to view the inbox.");
-      return;
-    }
-    if (response.status === 404 || response.status === 409) {
-      const stale = await response.json();
-      if (request.signal.aborted) return;
-      const lostAccess = response.status === 404;
-      if (lostAccess || stale.detail === "stale_ticket") {
-        clearDetail();
-        byId("detail-notice").textContent = lostAccess
-          ? "This ticket or review is no longer available. Reload to check your access."
-          : "The ticket changed. Reload its details before reviewing again.";
-        byId("detail-retry").hidden = false;
-        if (lostAccess) loadPage();
-        return;
-      }
-      pendingDecision = undefined;
-      reviewData = undefined;
-      byId("review-content").hidden = true;
-      reviewNotice.textContent = "Your decision was not applied. Reload to see the current review.";
-      reviewRefresh.hidden = false;
-      return;
-    }
-    if (response.status === 422 && submission) {
-      pendingDecision = undefined;
-      reviewNotice.textContent = "The decision was rejected. Check the draft text and citations.";
-      reviewActions.hidden = !reviewEditor.hidden;
-      return;
-    }
-    if (!response.ok) throw new Error("Review request failed");
-
-    const data = await response.json();
+    const data = submission
+      ? await inboxApi.decide(selectedTicketId, submission, token, request.signal)
+      : await inboxApi.review(selectedTicketId, token, request.signal);
     if (request.signal.aborted) return;
     if (data.ticket_version !== detailVersion) {
       clearDetail();
@@ -182,11 +142,39 @@ async function reviewFetch(submission) {
     reviewRetry.hidden = !canRetry;
     reviewRefresh.hidden = data.status !== "unavailable";
     if (recorded) clearEvidence();
-  } catch {
+  } catch (error) {
     if (request.signal.aborted) return;
+    if (error.status === 401 || error.status === 403) {
+      showConnect("Staff access is required. Reconnect to view the inbox.");
+      return;
+    }
+    if (error.status === 404 || error.status === 409) {
+      const lostAccess = error.status === 404;
+      if (lostAccess || error.detail === "stale_ticket") {
+        clearDetail();
+        byId("detail-notice").textContent = lostAccess
+          ? "This ticket or review is no longer available. Reload to check your access."
+          : "The ticket changed. Reload its details before reviewing again.";
+        byId("detail-retry").hidden = false;
+        if (lostAccess) loadPage();
+        return;
+      }
+      pendingDecision = undefined;
+      reviewData = undefined;
+      byId("review-content").hidden = true;
+      reviewNotice.textContent = "Your decision was not applied. Reload to see the current review.";
+      reviewRefresh.hidden = false;
+      return;
+    }
+    if (error.status === 422 && submission) {
+      pendingDecision = undefined;
+      reviewNotice.textContent = "The decision was rejected. Check the draft text and citations.";
+      reviewActions.hidden = !reviewEditor.hidden;
+      return;
+    }
     reviewNotice.textContent = pendingDecision
       ? "The decision could not be confirmed. Reload the review before retrying."
-      : "Could not load the review.";
+      : requestErrorMessage(error, "Could not load the review.");
     reviewActions.hidden = !!pendingDecision || reviewActions.hidden;
     if (pendingDecision) reviewEditor.hidden = true;
     reviewRefresh.hidden = false;
