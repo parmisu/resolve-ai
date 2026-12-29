@@ -94,6 +94,9 @@ tickets. Repeated runs skip existing demo records without overwriting them.
 All seed data is fictional. Subscription dates are fixed for reproducibility.
 Seeded users are database fixtures; they do not provide a login mechanism.
 
+For a five-step walkthrough with visible Inbox tickets, see the
+[ResolveAI support demo](docs/support-demo.md).
+
 ### Run checks
 
 ```bash
